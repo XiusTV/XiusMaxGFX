@@ -68,7 +68,23 @@ NS.OpenOptions = NS.Options.Show
 
 function NS.Options.Refresh()
     local Lib = SettingsLib()
-    if Lib and Lib.RefreshPage and Lib.frame and Lib.frame:IsShown() and Lib.page == "Graphics" and Lib.mode ~= "profiles" then
+    if not Lib or not Lib.frame or not Lib.frame:IsShown() then
+        return
+    end
+    if Lib.page ~= "Graphics" or Lib.mode == "profiles" then
+        return
+    end
+    -- Prefer a controls-only refresh so XiusCore widgets live-update immediately
+    -- without rebuilding the whole Graphics page when that API exists.
+    if type(Lib.RefreshControls) == "function" then
+        Lib:RefreshControls()
+        return
+    end
+    if type(Lib.RefreshModule) == "function" then
+        Lib:RefreshModule("Graphics")
+        return
+    end
+    if type(Lib.RefreshPage) == "function" then
         Lib:RefreshPage()
     end
 end
@@ -89,23 +105,20 @@ do
     end
 end
 
-local INTENSITY = {
+NS.Data.intensityOptions = NS.Data.intensityOptions or {
     { value = "off", text = "OFF" },
     { value = "low", text = "LOW" },
     { value = "balance", text = "BAL" },
     { value = "ultimate", text = "MAX" },
 }
-
-local AA_MODES = {
+NS.Data.aaModes = NS.Data.aaModes or {
     { value = 0, text = "Off" },
     { value = 1, text = "Low (FXAA)" },
     { value = 2, text = "Medium (CMAA)" },
     { value = 4, text = "Max (CMAA 2 / Advanced)" },
 }
-
-local TINT_PREVIEW_TEX = "Interface\\AddOns\\XiusMaxGraphics\\Media\\tint-preview"
-
-local TINT_NAMES = {
+NS.Data.tintPreviewTex = NS.Data.tintPreviewTex or "Interface\\AddOns\\XiusMaxGraphics\\Media\\tint-preview"
+NS.Data.tintNames = NS.Data.tintNames or {
     [0] = "None",
     [1] = "Sepia",
     [2] = "Warm",
@@ -114,13 +127,17 @@ local TINT_NAMES = {
     [5] = "Emerald",
     [6] = "Dusk",
 }
-
-local SUB_TABS = {
+NS.Data.subTabs = NS.Data.subTabs or {
     { id = "general", text = "General", width = 96 },
     { id = "world", text = "World & Terrain", width = 132 },
     { id = "lighting", text = "Lighting & Effects", width = 142 },
     { id = "camera", text = "Camera & Sparkles", width = 142 },
 }
+local INTENSITY = NS.Data.intensityOptions
+local AA_MODES = NS.Data.aaModes
+local TINT_PREVIEW_TEX = NS.Data.tintPreviewTex
+local TINT_NAMES = NS.Data.tintNames
+local SUB_TABS = NS.Data.subTabs
 
 local function CreateBorder(frame, thickness, outset, r, g, b, a)
     local edges = {}
@@ -346,7 +363,9 @@ local function ResetSavedSettings()
         return
     end
     for key, value in pairs(NS.DEFAULTS) do
-        db[key] = CopySetting(value)
+        if key ~= "engineBackup" then
+            db[key] = CopySetting(value)
+        end
     end
     if NS.InitDB then
         NS.InitDB()
@@ -422,7 +441,8 @@ local function SetIntensity(key, value)
     end
     if NS.ApplySingleFeature then
         NS.ApplySingleFeature(key)
-    elseif NS.Options and NS.Options.Refresh then
+    end
+    if NS.Options and NS.Options.Refresh then
         NS.Options.Refresh()
     end
 end
@@ -544,17 +564,17 @@ local function BuildWorldTab(api)
         return ReadCVar("farclip", 7000)
     end, function(value)
         WriteCVar("farclip", value, "RAIDfarclip")
-    end, "Maximum draw distance for scenery and terrain. Forever supports up to 7000 (10000 on modern).")
+    end, "Maximum draw distance for scenery and terrain. Ultimate targets 10000; Forever may clamp near 7000.")
     api:AddSlider("Terrain detail (terrainLodDist)", 50, 1000, 10, function()
         return ReadCVar("terrainLodDist", 650)
     end, function(value)
         WriteCVar("terrainLodDist", value, "RAIDterrainLodDist")
     end, "Distance up to which terrain keeps its full geometric detail.")
-    api:AddSlider("Horizon start (horizonStart)", 185, 4000, 50, function()
-        return ReadCVar("horizonStart", 3000)
+    api:AddSlider("Horizon start (horizonStart)", 50, 4000, 50, function()
+        return ReadCVar("horizonStart", 2500)
     end, function(value)
         WriteCVar("horizonStart", value, "RAIDhorizonStart")
-    end, "Distance where distant horizon blending begins.")
+    end, "Where horizon fog blending begins. Kept below farclip automatically — setting it equal to farclip strips atmospheric haze on zone borders.")
     api:AddSlider("Ground clutter distance (groundEffectDist)", 0, 500, 10, function()
         return ReadCVar("groundEffectDist", 300)
     end, function(value)
@@ -608,6 +628,7 @@ end
 local function BuildCameraTab(api)
     api:AddSection("Camera")
     AddFeatureRow(api, "extendedCamera")
+    AddFeatureRow(api, "maxStreaming")
     api:AddSlider("Max camera zoom factor", 1.0, 4.0, 0.1, function()
         return ReadCVar("cameraDistanceMaxZoomFactor", 4.0)
     end, function(value)
@@ -644,7 +665,7 @@ local function BuildCameraTab(api)
         return Checked("showSoftTargetInteractIcons")
     end, function(value)
         SetChecked("showSoftTargetInteractIcons", value)
-    end, "Overhead icons on NPCs and quest givers. Presets turn this off. You will be asked to reload as soon as you change this.")
+    end, "Overhead icons on NPCs and quest givers. Independent of presets. You will be asked to reload when this changes.")
 end
 
 function NS.RegisterSettingsModule()

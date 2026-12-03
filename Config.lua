@@ -14,26 +14,120 @@ if not XiusCore then
     return
 end
 
-NS.VERSION = "1.7.0"
+NS.VERSION = "1.7.2"
+
+-- Shared ns tables keep file-scope locals low (Lua 5.1 <200 / target <140).
+NS.State = NS.State or {}
+NS.Fn = NS.Fn or {}
+NS.Data = NS.Data or {}
+NS.UI = NS.UI or {}
+-- Service handles live here so Core.lua rebinding NS.State never drops them.
+NS._svc = NS._svc or {}
+
+function NS.CoreAPI()
+    local core = _G.XiusCore
+    if type(core) == "table" and type(core.UseService) == "function" then
+        return core
+    end
+end
+
+function NS.Secrets()
+    local svc = NS._svc
+    if svc.secrets == nil then
+        local core = NS.CoreAPI()
+        svc.secrets = (core and core:UseService("SecretValue")) or false
+    end
+    if svc.secrets then
+        return svc.secrets
+    end
+end
+
+function NS.CombatGate()
+    local svc = NS._svc
+    if svc.combat == nil then
+        local core = NS.CoreAPI()
+        svc.combat = (core and core:UseService("CombatGate")) or false
+    end
+    if svc.combat then
+        return svc.combat
+    end
+end
+
+-- True when a 16001 secret / inaccessible value must not be formatted or used in math.
+function NS.IsSecret(value)
+    local secrets = NS.Secrets()
+    if secrets then
+        return secrets:IsSecret(value)
+    end
+    if value == nil then
+        return false
+    end
+    local core = _G.XiusCore
+    if core and core.Hidden then
+        return core:Hidden(value) and true or false
+    end
+    if issecretvalue then
+        local ok, secret = pcall(issecretvalue, value)
+        if ok then
+            if secret then
+                return true
+            end
+        elseif type(secret) == "string" and string.find(secret, "secret", 1, true) then
+            return true
+        end
+    end
+    if canaccessvalue then
+        local ok, can = pcall(canaccessvalue, value)
+        if ok and not can then
+            return true
+        end
+        if not ok and type(can) == "string" and string.find(can, "secret", 1, true) then
+            return true
+        end
+    end
+    return false
+end
 
 function NS.CanRead(value)
     if value == nil then
         return false
     end
-    if issecretvalue then
-        local ok, secret = pcall(issecretvalue, value)
-        if ok and secret then
-            return false
+    return not NS.IsSecret(value)
+end
+
+function NS.InCombat()
+    local gate = NS.CombatGate()
+    if gate and gate.InCombat then
+        return gate:InCombat()
+    end
+    if type(InCombatLockdown) == "function" then
+        local ok, locked = pcall(InCombatLockdown)
+        if not ok or NS.IsSecret(locked) or locked then
+            return true
         end
     end
-    if canaccessvalue then
-        local ok, allowed = pcall(canaccessvalue, value)
-        if ok and not allowed then
-            return false
-        end
+    return false
+end
+
+-- Queue UI / CVar work until PLAYER_REGEN_ENABLED via XiusCore CombatGate.
+function NS.DeferCombat(key, fn)
+    local gate = NS.CombatGate()
+    if gate and gate.Defer then
+        return gate:Defer(key, fn)
+    end
+    if NS.InCombat() then
+        return false
+    end
+    if type(fn) == "function" then
+        pcall(fn)
     end
     return true
 end
+
+NS.Fn.IsSecret = NS.IsSecret
+NS.Fn.CanRead = NS.CanRead
+NS.Fn.InCombat = NS.InCombat
+NS.Fn.DeferCombat = NS.DeferCombat
 
 -- graphicsQuality CVar is 0-9; Options slider shows CVar+1 (1-10).
 NS.PROFILE_QUALITY_UI = {
@@ -54,15 +148,25 @@ NS.PROFILE_QUALITY = {
 -- Forever 1.60.1 rejects out-of-bounds CVar writes and keeps the old value instead of clamping.
 -- When a retail ceiling is rejected by the engine, Core.lua immediately falls back to these
 -- measured Forever maximums so the setting still reaches Forever's true limit.
+-- Forever may reject retail-high ceilings; Core falls back to these measured limits.
 NS.FALLBACK_CVARS = {
     farclip = 7000,
     RAIDfarclip = 7000,
     horizonClip = 7000,
     RAIDhorizonClip = 7000,
+    -- Keep below farclip (~36%) so Forever fallbacks never strip zone fog.
+    horizonStart = 2500,
+    RAIDhorizonStart = 2500,
     groundEffectDist = 300,
     RAIDgroundEffectDist = 300,
     groundEffectFade = 300,
     doodadLodScale = 100,
+    terrainLodDist = 1000,
+    RAIDterrainLodDist = 1000,
+    entityLodDist = 100,
+    RAIDentityLodDist = 100,
+    shadowTextureSize = 2048,
+    RAIDshadowTextureSize = 2048,
     SSAO = 3,
     RAIDSSAO = 3,
     volumeFogLevel = 3,
@@ -72,6 +176,22 @@ NS.FALLBACK_CVARS = {
     ffxAntiAliasingMode = 2,
     cameraDistanceMaxZoomFactor = 2.6,
     spellClutter = 1,
+}
+
+-- Never written by presets / feature bundles. Soft-target icons and outline mode are
+-- owned by independent toggles; renderScale stays at the user's display choice.
+NS.PRESET_PROTECTED_CVARS = {
+    SoftTargetIconGameObject = true,
+    SoftTargetIconInteract = true,
+    OutlineEngineMode = true,
+    RAIDOutlineEngineMode = true,
+    graphicsOutlineMode = true,
+    raidGraphicsOutlineMode = true,
+    Outline = true,
+    outlineModeShowLootEffectWhenDisabled = true,
+    ShowQuestObjectHighlightEffect = true,
+    renderScale = true,
+    RaidRenderScale = true,
 }
 
 -- Explicitly reset bloom/post-process CVars that can clip bright outdoor zones (e.g. Mount Hyjal)
@@ -156,12 +276,13 @@ NS.MENU_GRAPHICS = {
         RAIDVolumeFogLevel = 0,
         sunShafts = 0,
         RAIDsunShafts = 0,
+        -- horizonStart must stay below farclip or zone transitions strip atmospheric fog.
         farclip = 185,
         horizonClip = 185,
-        horizonStart = 185,
+        horizonStart = 70,
         RAIDfarclip = 185,
         RAIDhorizonClip = 185,
-        RAIDhorizonStart = 185,
+        RAIDhorizonStart = 70,
         terrainLodDist = 50,
         lodObjectCullDist = 15,
         RAIDterrainLodDist = 50,
@@ -265,10 +386,10 @@ NS.MENU_GRAPHICS = {
         RAIDsunShafts = 0,
         farclip = 1300,
         horizonClip = 1300,
-        horizonStart = 600,
+        horizonStart = 500,
         RAIDfarclip = 1300,
         RAIDhorizonClip = 1300,
-        RAIDhorizonStart = 600,
+        RAIDhorizonStart = 500,
         terrainLodDist = 200,
         lodObjectCullDist = 20,
         RAIDterrainLodDist = 200,
@@ -372,10 +493,10 @@ NS.MENU_GRAPHICS = {
         RAIDsunShafts = 0,
         farclip = 2600,
         horizonClip = 2600,
-        horizonStart = 1200,
+        horizonStart = 1000,
         RAIDfarclip = 2600,
         RAIDhorizonClip = 2600,
-        RAIDhorizonStart = 1200,
+        RAIDhorizonStart = 1000,
         terrainLodDist = 400,
         lodObjectCullDist = 30,
         RAIDterrainLodDist = 400,
@@ -482,7 +603,7 @@ NS.MENU_GRAPHICS = {
         horizonStart = 1800,
         RAIDfarclip = 5000,
         RAIDhorizonClip = 5000,
-        RAIDhorizonStart = 1600,
+        RAIDhorizonStart = 1800,
         terrainLodDist = 600,
         lodObjectCullDist = 50,
         RAIDterrainLodDist = 500,
@@ -521,6 +642,7 @@ NS.MENU_GRAPHICS = {
         worldBaseMip = 0,
         ffxDeath = 0,
     },
+    -- Forever 16001 / Camelot: push every safe validated ceiling. renderScale is never set here.
     ultimate = {
         graphicsShadowQuality = 5,
         graphicsLiquidDetail = 3,
@@ -558,11 +680,13 @@ NS.MENU_GRAPHICS = {
         RAIDprojectedTextures = 1,
         shadowMode = 4,
         shadowSoft = 1,
-        shadowTextureSize = 2048,
+        shadowTextureSize = 4096,
+        shadowNumCascades = 4,
         RAIDshadowMode = 4,
-        RAIDshadowTextureSize = 2048,
+        RAIDshadowTextureSize = 4096,
         SSAO = 4,
         RAIDSSAO = 4,
+        ssaoType = 2,
         waterDetail = 3,
         RAIDWaterDetail = 3,
         pbrLiquidDetail = 3,
@@ -570,9 +694,10 @@ NS.MENU_GRAPHICS = {
         reflectionMode = 3,
         refraction = 2,
         RAIDrefraction = 2,
-        rippleDetail = 2,
-        RAIDrippleDetail = 2,
+        rippleDetail = 3,
+        RAIDrippleDetail = 3,
         particleDensity = 100,
+        particleDetail = 3,
         particleMTDensity = 100,
         RAIDparticleDensity = 100,
         RAIDparticleMTDensity = 100,
@@ -580,52 +705,63 @@ NS.MENU_GRAPHICS = {
         weatherDensity = 3,
         RAIDweatherDensity = 3,
         skyCloudLod = 3,
-        volumeFog = 0,
-        volumeFogLevel = 0,
-        RAIDVolumeFogLevel = 0,
-        sunShafts = 0,
-        RAIDsunShafts = 0,
+        volumeFog = 1,
+        volumeFogLevel = 3,
+        RAIDVolumeFogLevel = 3,
+        sunShafts = 2,
+        RAIDsunShafts = 2,
+        -- Keep horizonStart ~35% of farclip so flying across zones retains haze (never >= farclip).
         farclip = 10000,
         horizonClip = 10000,
-        horizonStart = 3000,
+        horizonStart = 2800,
         RAIDfarclip = 10000,
         RAIDhorizonClip = 10000,
-        RAIDhorizonStart = 3000,
-        terrainLodDist = 1000,
+        RAIDhorizonStart = 2800,
+        terrainLodDist = 1500,
+        terrainLodDoFDistance = 1000,
         lodObjectCullDist = 100,
-        RAIDterrainLodDist = 1000,
+        RAIDterrainLodDist = 1500,
         RAIDlodObjectCullDist = 100,
         groundEffectDensity = 256,
         groundEffectDist = 500,
-        groundEffectFade = 370,
+        groundEffectFade = 500,
         RAIDgroundEffectDensity = 256,
         RAIDgroundEffectDist = 500,
+        RAIDgroundEffectFade = 500,
         physicsLevel = 2,
         ffxGlow = 0,
         ResampleAlwaysSharpen = 1,
         ResampleQuality = 3,
-        -- 0 is maximum sharpness on Forever 1.60.1 (0.15 keeps crisp edges without ringing artifacts).
+        -- Forever clamps near 0.15 (0 = sharpest); keep crisp edges without ringing.
         ResampleSharpness = 0.15,
         textureFilteringMode = 5,
         ffxAntiAliasingMode = 4,
         MSAAQuality = 0,
+        VRSMode = 0,
         specular = 1,
         componentSpecular = 1,
         cameraDistanceMaxZoomFactor = 4.0,
+        cameraFov = 90,
         clusteredShading = 0,
         RAIDclusteredShading = 0,
         maxLightCount = 8,
-        entityLodDist = 50,
-        RAIDentityLodDist = 50,
+        entityLodDist = 500,
+        RAIDentityLodDist = 500,
         entityShadowFadeScale = 50,
         RAIDentityShadowFadeScale = 50,
         wmoLodDist = 1000,
         RAIDwmoLodDist = 1000,
-        lodObjectFadeScale = 160,
-        lodObjectCullSize = 8,
-        RAIDlodObjectCullSize = 8,
-        doodadLodScale = 160,
+        doodadLodDist = 1000,
+        lodObjectFadeScale = 200,
+        lodObjectCullSize = 14,
+        lodObjectMinSize = 0,
+        RAIDlodObjectCullSize = 14,
+        doodadLodScale = 200,
         componentTextureLevel = 0,
+        componentTexLoadLimit = 48,
+        componentThread = 12,
+        M2UseThreads = 3,
+        bodyQuota = 250,
         worldBaseMip = 0,
         ffxDeath = 0,
     },
@@ -657,9 +793,10 @@ NS.FEATURES = {
             raidGraphicsGroundClutter = 9,
             groundEffectDensity = 256,
             groundEffectDist = 500,
-            groundEffectFade = 370,
+            groundEffectFade = 500,
             RAIDgroundEffectDensity = 256,
             RAIDgroundEffectDist = 500,
+            RAIDgroundEffectFade = 500,
         },
         balance = {
             graphicsGroundClutter = 6,
@@ -690,30 +827,31 @@ NS.FEATURES = {
             raidGraphicsViewDistance = 9,
             farclip = 10000,
             horizonClip = 10000,
-            horizonStart = 3000,
+            horizonStart = 2800,
             RAIDfarclip = 10000,
             RAIDhorizonClip = 10000,
-            RAIDhorizonStart = 3000,
+            RAIDhorizonStart = 2800,
         },
         balance = {
             graphicsViewDistance = 6,
             raidGraphicsViewDistance = 6,
+            -- ~36% of farclip — natural haze at 4k–6k view distances.
             farclip = 5000,
             horizonClip = 5000,
             horizonStart = 1800,
             RAIDfarclip = 5000,
             RAIDhorizonClip = 5000,
-            RAIDhorizonStart = 1600,
+            RAIDhorizonStart = 1800,
         },
         low = {
             graphicsViewDistance = 2,
             raidGraphicsViewDistance = 2,
             farclip = 1300,
             horizonClip = 1300,
-            horizonStart = 600,
+            horizonStart = 500,
             RAIDfarclip = 1300,
             RAIDhorizonClip = 1300,
-            RAIDhorizonStart = 600,
+            RAIDhorizonStart = 500,
         },
     },
     {
@@ -724,19 +862,22 @@ NS.FEATURES = {
         ultimate = {
             graphicsEnvironmentDetail = 9,
             raidGraphicsEnvironmentDetail = 9,
-            terrainLodDist = 1000,
+            terrainLodDist = 1500,
+            terrainLodDoFDistance = 1000,
             lodObjectCullDist = 100,
-            entityLodDist = 50,
+            entityLodDist = 500,
             wmoLodDist = 1000,
             RAIDwmoLodDist = 1000,
-            lodObjectFadeScale = 160,
-            lodObjectCullSize = 8,
-            RAIDlodObjectCullSize = 8,
-            doodadLodScale = 160,
+            doodadLodDist = 1000,
+            lodObjectFadeScale = 200,
+            lodObjectCullSize = 14,
+            lodObjectMinSize = 0,
+            RAIDlodObjectCullSize = 14,
+            doodadLodScale = 200,
             skyCloudLod = 3,
-            RAIDterrainLodDist = 1000,
+            RAIDterrainLodDist = 1500,
             RAIDlodObjectCullDist = 100,
-            RAIDentityLodDist = 50,
+            RAIDentityLodDist = 500,
         },
         balance = {
             graphicsEnvironmentDetail = 6,
@@ -776,16 +917,17 @@ NS.FEATURES = {
     {
         key = "maxShadows",
         label = "Maximum shadows",
-        tip = "Soft shadows, shadow mode, and 2048 shadow map resolution. Heavy on FPS.",
+        tip = "Soft shadows, 4 cascades, and 4096 shadow map resolution. Heavy on FPS.",
         category = "lighting",
         ultimate = {
             shadowMode = 4,
             shadowSoft = 1,
-            shadowTextureSize = 2048,
+            shadowTextureSize = 4096,
+            shadowNumCascades = 4,
             graphicsShadowQuality = 5,
             raidGraphicsShadowQuality = 5,
             RAIDshadowMode = 4,
-            RAIDshadowTextureSize = 2048,
+            RAIDshadowTextureSize = 4096,
             entityShadowFadeScale = 50,
             RAIDentityShadowFadeScale = 50,
         },
@@ -819,6 +961,7 @@ NS.FEATURES = {
         category = "lighting",
         ultimate = {
             SSAO = 4,
+            ssaoType = 2,
             graphicsSSAO = 4,
             RAIDSSAO = 4,
             raidGraphicsSSAO = 4,
@@ -843,8 +986,8 @@ NS.FEATURES = {
         category = "lighting",
         ultimate = {
             volumeFog = 1,
-            volumeFogLevel = 2,
-            RAIDVolumeFogLevel = 2,
+            volumeFogLevel = 3,
+            RAIDVolumeFogLevel = 3,
         },
         balance = {
             volumeFog = 1,
@@ -860,11 +1003,11 @@ NS.FEATURES = {
     {
         key = "sunShafts",
         label = "God rays / sun shafts",
-        tip = "Light shafts through trees and windows (capped to prevent bright outdoor bloom clipping).",
+        tip = "Light shafts through trees and windows. Ultimate uses the Forever max (2).",
         category = "lighting",
         ultimate = {
-            sunShafts = 1,
-            RAIDsunShafts = 1,
+            sunShafts = 2,
+            RAIDsunShafts = 2,
         },
         balance = {
             sunShafts = 1,
@@ -884,6 +1027,7 @@ NS.FEATURES = {
             graphicsParticleDensity = 5,
             raidGraphicsParticleDensity = 5,
             particleDensity = 100,
+            particleDetail = 3,
             particleMTDensity = 100,
             DepthBasedOpacity = 1,
             weatherDensity = 3,
@@ -932,8 +1076,8 @@ NS.FEATURES = {
             waterDetail = 3,
             reflectionMode = 3,
             refraction = 2,
-            rippleDetail = 2,
-            RAIDrippleDetail = 2,
+            rippleDetail = 3,
+            RAIDrippleDetail = 3,
             RAIDWaterDetail = 3,
             RAIDrefraction = 2,
         },
@@ -995,13 +1139,15 @@ NS.FEATURES = {
     {
         key = "crispImage",
         label = "Crystal-clear image (no bloom + sharpen)",
-        tip = "Disables bloom and enables strong resample sharpening (0.15 on Forever).",
+        tip = "Disables bloom, keeps ResampleAlwaysSharpen on, leaves renderScale at your display setting.",
         category = "image",
         ultimate = {
             ffxGlow = 0,
             ResampleAlwaysSharpen = 1,
             ResampleQuality = 3,
             ResampleSharpness = 0.15,
+            textureFilteringMode = 5,
+            VRSMode = 0,
         },
         balance = {
             ffxGlow = 0,
@@ -1020,11 +1166,38 @@ NS.FEATURES = {
     {
         key = "extendedCamera",
         label = "Extended camera zoom",
-        tip = "How far the camera can zoom out (4.0 on Forever, 2.6 on modern; zero FPS cost).",
+        tip = "How far the camera can zoom out and FOV (4.0 / 90 on Forever; zero FPS cost).",
         category = "image",
-        ultimate = { cameraDistanceMaxZoomFactor = 4.0 },
+        ultimate = {
+            cameraDistanceMaxZoomFactor = 4.0,
+            cameraFov = 90,
+        },
         balance = { cameraDistanceMaxZoomFactor = 4.0 },
         low = { cameraDistanceMaxZoomFactor = 4.0 },
+    },
+    {
+        key = "maxStreaming",
+        label = "Maximum asset streaming",
+        tip = "Component texture load limit, worker threads, and body quota for Forever 16001.",
+        category = "image",
+        ultimate = {
+            componentTexLoadLimit = 48,
+            componentThread = 12,
+            M2UseThreads = 3,
+            bodyQuota = 250,
+        },
+        balance = {
+            componentTexLoadLimit = 32,
+            componentThread = 8,
+            M2UseThreads = 2,
+            bodyQuota = 200,
+        },
+        low = {
+            componentTexLoadLimit = 16,
+            componentThread = 4,
+            M2UseThreads = 1,
+            bodyQuota = 100,
+        },
     },
     {
         key = "colorfulDeath",
@@ -1103,60 +1276,76 @@ for i = 1, #NS.FEATURES do
 end
 
 -- These rows are the effect itself. OFF means off, not the Defaults level.
-local volumeFogOff = {
+NS._featureOff = NS._featureOff or {}
+NS._featureOff.volumeFog = {
     volumeFog = 0,
     volumeFogLevel = 0,
     RAIDVolumeFogLevel = 0,
 }
-NS.FEATURE_BY_KEY.volumeFog.off = volumeFogOff
+NS.FEATURE_BY_KEY.volumeFog.off = NS._featureOff.volumeFog
 NS.FEATURE_BY_KEY.volumeFog.offByBase = {
-    defaults = volumeFogOff,
-    low = volumeFogOff,
-    potato = volumeFogOff,
+    defaults = NS._featureOff.volumeFog,
+    low = NS._featureOff.volumeFog,
+    potato = NS._featureOff.volumeFog,
 }
 
-local sunShaftsOff = {
+NS._featureOff.sunShafts = {
     sunShafts = 0,
     RAIDsunShafts = 0,
 }
-NS.FEATURE_BY_KEY.sunShafts.off = sunShaftsOff
+NS.FEATURE_BY_KEY.sunShafts.off = NS._featureOff.sunShafts
 NS.FEATURE_BY_KEY.sunShafts.offByBase = {
-    defaults = sunShaftsOff,
-    low = sunShaftsOff,
-    potato = sunShaftsOff,
+    defaults = NS._featureOff.sunShafts,
+    low = NS._featureOff.sunShafts,
+    potato = NS._featureOff.sunShafts,
 }
 
-local projectedOff = {
+NS._featureOff.projectedTextures = {
     graphicsProjectedTextures = 0,
     raidGraphicsProjectedTextures = 0,
     projectedTextures = 0,
     RAIDprojectedTextures = 0,
 }
-NS.FEATURE_BY_KEY.projectedTextures.off = projectedOff
+NS.FEATURE_BY_KEY.projectedTextures.off = NS._featureOff.projectedTextures
 NS.FEATURE_BY_KEY.projectedTextures.offByBase = {
-    defaults = projectedOff,
-    low = projectedOff,
-    potato = projectedOff,
+    defaults = NS._featureOff.projectedTextures,
+    low = NS._featureOff.projectedTextures,
+    potato = NS._featureOff.projectedTextures,
 }
 
-local extendedCameraOff = {
+local featureOff = NS._featureOff
+
+featureOff.extendedCamera = {
     cameraDistanceMaxZoomFactor = 1.9,
 }
-NS.FEATURE_BY_KEY.extendedCamera.off = extendedCameraOff
+NS.FEATURE_BY_KEY.extendedCamera.off = featureOff.extendedCamera
 NS.FEATURE_BY_KEY.extendedCamera.offByBase = {
-    defaults = extendedCameraOff,
-    low = extendedCameraOff,
-    potato = extendedCameraOff,
+    defaults = featureOff.extendedCamera,
+    low = featureOff.extendedCamera,
+    potato = featureOff.extendedCamera,
 }
 
-local colorfulDeathOff = {
+featureOff.colorfulDeath = {
     ffxDeath = 1,
 }
-NS.FEATURE_BY_KEY.colorfulDeath.off = colorfulDeathOff
+NS.FEATURE_BY_KEY.colorfulDeath.off = featureOff.colorfulDeath
 NS.FEATURE_BY_KEY.colorfulDeath.offByBase = {
-    defaults = colorfulDeathOff,
-    low = colorfulDeathOff,
-    potato = colorfulDeathOff,
+    defaults = featureOff.colorfulDeath,
+    low = featureOff.colorfulDeath,
+    potato = featureOff.colorfulDeath,
+}
+
+featureOff.maxStreaming = {
+    componentTexLoadLimit = 16,
+    componentThread = 4,
+    M2UseThreads = 1,
+    bodyQuota = 100,
+}
+NS.FEATURE_BY_KEY.maxStreaming.off = featureOff.maxStreaming
+NS.FEATURE_BY_KEY.maxStreaming.offByBase = {
+    defaults = featureOff.maxStreaming,
+    low = featureOff.maxStreaming,
+    potato = featureOff.maxStreaming,
 }
 
 -- Zero-FPS-cost quality-of-life features that stay MAX across every preset.
@@ -1170,6 +1359,7 @@ NS.LOW_OFF_FEATURES = {
     volumeFog = true,
     sunShafts = true,
     crispImage = true,
+    maxStreaming = true,
 }
 
 NS.VALID_PROFILES = {
@@ -1196,6 +1386,9 @@ NS.DEFAULTS = {
     baseProfile = "ultimate",
     intensity = {},
     customCVars = {},
+    -- Pre-addon live engine snapshot. Captured once before first apply and
+    -- restored when Max Graphics is turned off so XiusCore toggles stay clean.
+    engineBackup = {},
     tint = 0,
     tintStrength = 50,
     questItemSparkles = true,
@@ -1249,6 +1442,21 @@ function NS.InitDB()
     if type(db.customCVars) ~= "table" then
         db.customCVars = {}
     end
+    if type(db.engineBackup) ~= "table" then
+        db.engineBackup = {}
+    end
+    -- Drop illegal custom override entries so XiusCore sliders stay in sync.
+    do
+        local lighting = NS.SAFE_LIGHTING_RESET
+        local protected = NS.PRESET_PROTECTED_CVARS
+        for name, value in pairs(db.customCVars) do
+            if type(name) ~= "string" or name == "" or tonumber(value) == nil
+                or (lighting and lighting[name] ~= nil)
+                or (protected and protected[name]) then
+                db.customCVars[name] = nil
+            end
+        end
+    end
     if not NS.VALID_PROFILES[db.profile] then
         db.profile = "ultimate"
     end
@@ -1265,6 +1473,8 @@ function NS.InitDB()
     elseif db.profile == "low" or db.baseProfile == "low" then
         defaultIntensity = "low"
     end
+    -- Merge only missing keys. Never force-overwrite saved feature toggles on login
+    -- (SetProfile owns full preset matrices; InitDB must stay non-destructive).
     for i = 1, #NS.FEATURES do
         local key = NS.FEATURES[i].key
         if db[key] == nil then
@@ -1273,7 +1483,9 @@ function NS.InitDB()
             elseif db.profile == "defaults" then
                 db[key] = key == "projectedTextures"
             elseif db.profile == "low" then
-                db[key] = not NS.LOW_OFF_FEATURES[key]
+                db[key] = not (NS.LOW_OFF_FEATURES and NS.LOW_OFF_FEATURES[key])
+            elseif db.profile == "balance" and (key == "volumeFog" or key == "sunShafts" or key == "maxStreaming") then
+                db[key] = false
             else
                 db[key] = true
             end
@@ -1282,36 +1494,18 @@ function NS.InitDB()
         end
         local intensity = db.intensity[key]
         if intensity ~= "ultimate" and intensity ~= "balance" and intensity ~= "low" and intensity ~= "off" then
-            db.intensity[key] = defaultIntensity
+            if db[key] then
+                db.intensity[key] = defaultIntensity
+            else
+                db.intensity[key] = "off"
+            end
         end
-        if NS.ALWAYS_MAX_FEATURES[key] and db.profile ~= "custom" then
+        if NS.ALWAYS_MAX_FEATURES and NS.ALWAYS_MAX_FEATURES[key] and db.profile ~= "custom" then
             db[key] = true
             db.intensity[key] = "ultimate"
-        elseif db.profile == "ultimate" or db.profile == "balance" then
-            if key == "volumeFog" or key == "sunShafts" then
-                db[key] = false
-                db.intensity[key] = "off"
-            else
-                db[key] = true
-                db.intensity[key] = db.profile
-            end
-        elseif db.profile == "low" then
-            if key == "projectedTextures" then
-                db[key] = true
-                db.intensity[key] = "ultimate"
-            elseif NS.LOW_OFF_FEATURES[key] then
-                db[key] = false
-                db.intensity[key] = "off"
-            else
-                db[key] = true
-                db.intensity[key] = "low"
-            end
-        elseif db.profile == "potato" then
-            db[key] = false
-            db.intensity[key] = "off"
         end
     end
-    if db.profile == "defaults" then
+    if db.profile == "defaults" and db.projectedTextures == nil then
         db.projectedTextures = true
         db.intensity.projectedTextures = "ultimate"
     end
@@ -1337,6 +1531,11 @@ function NS.InitDB()
     db.showSoftTargetInteractIcons = db.showSoftTargetInteractIcons and true or false
     db.chatMessages = db.chatMessages ~= false
     NS.db = db
+    -- Keep the addon SavedVariables table and XiusCore profile mirror identical.
+    XiusMaxGraphicsDB = db
+    if type(XiusUIDB) == "table" then
+        XiusUIDB.graphics = db
+    end
 end
 
 function NS.Print(msg)

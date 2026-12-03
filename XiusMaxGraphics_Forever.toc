@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: |cffd4a85aXius|r |cff5fd3f0Max Graphics|r
-## Notes: Pick-and-choose graphics upgrades and loot sparkles for World of Warcraft Forever. Type /xmg
+## Notes: Pick-and-choose graphics upgrades and loot sparkles for World of Warcraft Forever. Type /xgfx
 ## Author: Xius
-## Version: 1.7.0
+## Version: 1.7.2
 ## SavedVariables: XiusMaxGraphicsDB
 ## LoadSavedVariablesFirst: 1
 ## IconTexture: Interface\Icons\INV_Misc_Spyglass_03
@@ -12,12 +12,13 @@
 ## AddonCompartmentFuncOnLeave: XiusMaxGraphics_OnAddonCompartmentLeave
 ## Category: User Interface
 ## Group: XiusCore
-## Dependencies: XiusCore
-## RequiredDeps: XiusCore
+## OptionalDeps: XiusCore
 ## X-Part-Of: XiusCore
 ## AllowLoadGameType: forever, camelot
 
 Config.lua
+Presets.lua
 Core.lua
 Sparkles.lua
 Libs/SettingsGlue.lua
+

@@ -14,60 +14,50 @@ if not XiusCore then
     return
 end
 
-local GetCVarFunc = (C_CVar and C_CVar.GetCVar) or GetCVar
-local SetCVarFunc = (C_CVar and C_CVar.SetCVar) or SetCVar
-local GetCVarInfoFunc = C_CVar and C_CVar.GetCVarInfo
-local InCombatLockdown = InCombatLockdown
+-- CVar API + mutable runtime live on ns tables to stay under Lua 5.1 local limits.
+NS._cv = NS._cv or {
+    Get = (C_CVar and C_CVar.GetCVar) or GetCVar,
+    Set = (C_CVar and C_CVar.SetCVar) or SetCVar,
+    GetInfo = C_CVar and C_CVar.GetCVarInfo,
+    GetDefault = (C_CVar and C_CVar.GetCVarDefault) or GetCVarDefault,
+}
+NS._rt = NS._rt or {
+    initialApplyDone = false,
+    reapplyTimer = nil,
+    settleTimer = nil,
+    fogTimer = nil,
+    fogSyncGen = 0,
+    reloadPending = false,
+    reloadAsked = nil,
+    outlineFast = 0.5,
+    loginSettleSeconds = 4.35,
+    applyingProtect = false,
+    missingCVars = {},
+    unwritableOutline = {},
+    rejectedMaxCVars = {},
+    managedCVarSet = nil,
+    managedCVarList = nil,
+    outlineTicker = nil,
+    outlineQuiet = 0,
+    outlineNames = {},
+    tintLayer = nil,
+    tintTexture = nil,
+    reapplyLeft = 0,
+    reloadParts = {},
+    reloadLines = {},
+    bundlePlan = {},
+}
+
+local CV = NS._cv
+local RT = NS._rt
+NS.State = RT
+NS.Data.cvars = CV
 local tonumber = tonumber
 local tostring = tostring
 local pairs = pairs
+local next = next
 local pcall = pcall
-
-local pendingApply = false
-local initialApplyDone = false
-local reapplyTimer
-local settleTimer
-local reloadPending = false
-local reloadAsked
-local OUTLINE_FAST = 0.5
-local LOGIN_SETTLE_SECONDS = 4.35
-local applyingProtect = false
-local missingCVars = {}
-local unwritableOutline = {}
-local rejectedMaxCVars = {}
-
-local function IsSecret(value)
-    if value == nil then
-        return false
-    end
-    if NS.CanRead then
-        return not NS.CanRead(value)
-    end
-    if issecretvalue then
-        local ok, secret = pcall(issecretvalue, value)
-        if not ok or secret then
-            return true
-        end
-    end
-    if canaccessvalue then
-        local ok, allowed = pcall(canaccessvalue, value)
-        if not ok or not allowed then
-            return true
-        end
-    end
-    return false
-end
-
-local function InCombat()
-    if type(InCombatLockdown) ~= "function" then
-        return false
-    end
-    local ok, locked = pcall(InCombatLockdown)
-    if not ok or IsSecret(locked) then
-        return true
-    end
-    return locked and true or false
-end
+local type = type
 
 local function SafeRegister(frame, event)
     pcall(frame.RegisterEvent, frame, event)
@@ -80,7 +70,7 @@ end
 -- Sparkles exist only while outline mode is disabled (0).
 -- Turning them off means outline mode High (2) plus the loot-sparkle flag off.
 -- Forever applies that change after a full game exit, not a UI reload.
-local OUTLINE_ON = {
+NS.OUTLINE_ON = {
     outlineModeShowLootEffectWhenDisabled = 1,
     graphicsOutlineMode = 0,
     OutlineEngineMode = 0,
@@ -90,7 +80,7 @@ local OUTLINE_ON = {
     ShowQuestObjectHighlightEffect = 1,
 }
 
-local OUTLINE_OFF = {
+NS.OUTLINE_OFF = {
     outlineModeShowLootEffectWhenDisabled = 0,
     graphicsOutlineMode = 2,
     OutlineEngineMode = 2,
@@ -100,82 +90,107 @@ local OUTLINE_OFF = {
     ShowQuestObjectHighlightEffect = 0,
 }
 
-local OUTLINE_WATCH = {}
-for k in pairs(OUTLINE_OFF) do
-    OUTLINE_WATCH[k] = true
-    OUTLINE_WATCH[string.lower(k)] = true
+NS.OUTLINE_WATCH = {}
+for k in pairs(NS.OUTLINE_OFF) do
+    NS.OUTLINE_WATCH[k] = true
+    NS.OUTLINE_WATCH[string.lower(k)] = true
 end
 
-local PROTECT_WATCH = {
+NS.PROTECT_WATCH = {
     SoftTargetIconGameObject = true,
     SoftTargetIconInteract = true,
 }
-for k in pairs(OUTLINE_WATCH) do
-    PROTECT_WATCH[k] = true
+for k in pairs(NS.OUTLINE_WATCH) do
+    NS.PROTECT_WATCH[k] = true
 end
-for k in pairs(PROTECT_WATCH) do
-    PROTECT_WATCH[string.lower(k)] = true
+for k in pairs(NS.PROTECT_WATCH) do
+    NS.PROTECT_WATCH[string.lower(k)] = true
+end
+
+do
+    local names = RT.outlineNames
+    for i = #names, 1, -1 do
+        names[i] = nil
+    end
+    for name in pairs(NS.OUTLINE_OFF) do
+        names[#names + 1] = name
+    end
 end
 
 local function CVarGet(name)
-    if not GetCVarFunc or missingCVars[name] then
+    if type(name) ~= "string" or name == "" or not CV.Get or RT.missingCVars[name] then
         return nil, "missing"
     end
-    local ok, value = pcall(GetCVarFunc, name)
+    local ok, value = pcall(CV.Get, name)
     if not ok or value == nil then
         return nil, "missing"
     end
-    if IsSecret(value) then
+    if NS.IsSecret(value) then
         return nil, "secret"
     end
     return value, "ok"
 end
 
+-- Existence only. Never call SetCVar for names that fail GetCVarInfo / GetCVarDefault / GetCVar.
 local function CVarExists(name)
-    if missingCVars[name] then
+    if type(name) ~= "string" or name == "" or RT.missingCVars[name] then
         return false
     end
-    if GetCVarInfoFunc then
-        local ok, value, defaultValue = pcall(GetCVarInfoFunc, name)
-        if not ok then
-            return false
+    if CV.GetInfo then
+        local ok, value, defaultValue = pcall(CV.GetInfo, name)
+        if ok then
+            if NS.IsSecret(value) or NS.IsSecret(defaultValue) then
+                return true
+            end
+            if value ~= nil or defaultValue ~= nil then
+                return true
+            end
         end
-        if IsSecret(value) or IsSecret(defaultValue) then
-            return true
+    end
+    if CV.GetDefault then
+        local ok, defaultValue = pcall(CV.GetDefault, name)
+        if ok then
+            if NS.IsSecret(defaultValue) then
+                return true
+            end
+            if defaultValue ~= nil then
+                return true
+            end
         end
-        return defaultValue ~= nil or value ~= nil
     end
     local _, status = CVarGet(name)
     return status == "ok" or status == "secret"
 end
 
 local function CVarSet(name, value)
-    if missingCVars[name] or not SetCVarFunc then
+    if type(name) ~= "string" or name == "" or RT.missingCVars[name] or not CV.Set then
+        return false
+    end
+    -- Hard gate: never SetCVar on unsupported / renamed CVars.
+    if not CVarExists(name) then
+        RT.missingCVars[name] = true
         return false
     end
     value = tostring(value)
     -- SetCVar returns true, false, or nil. Nil means a secure CVar refused the write.
-    local ok, result = pcall(SetCVarFunc, name, value)
+    local ok, result = pcall(CV.Set, name, value)
     if ok and result == true then
         return true
-    end
-    if not InCombat() and not CVarExists(name) then
-        missingCVars[name] = true
     end
     return false
 end
 
 local function ValuesMatch(a, b)
-    if IsSecret(a) or IsSecret(b) or a == nil or b == nil then
+    if NS.IsSecret(a) or NS.IsSecret(b) or a == nil or b == nil then
         return false
     end
     local na, nb = tonumber(a), tonumber(b)
-    if IsSecret(na) or IsSecret(nb) then
+    if NS.IsSecret(na) or NS.IsSecret(nb) then
         return false
     end
     if na and nb then
         local delta = na - nb
-        if IsSecret(delta) then
+        if NS.IsSecret(delta) then
             return false
         end
         if delta < 0 then
@@ -188,7 +203,7 @@ end
 
 local function ResolveTargetValue(name, value)
     local fallback = NS.FALLBACK_CVARS and NS.FALLBACK_CVARS[name]
-    if fallback ~= nil and rejectedMaxCVars[name] then
+    if fallback ~= nil and RT.rejectedMaxCVars[name] then
         local nv, nf = tonumber(value), tonumber(fallback)
         if nv and nf and nv > nf then
             return fallback
@@ -197,28 +212,191 @@ local function ResolveTargetValue(name, value)
     return value
 end
 
+function NS.SyncSavedVariables()
+    if NS.db and type(XiusMaxGraphicsDB) ~= "table" then
+        XiusMaxGraphicsDB = NS.db
+    elseif NS.db and XiusMaxGraphicsDB ~= NS.db then
+        XiusMaxGraphicsDB = NS.db
+    end
+    if type(XiusUIDB) == "table" and NS.db then
+        XiusUIDB.graphics = NS.db
+    end
+end
+
+local function AddManagedName(set, list, name)
+    if type(name) ~= "string" or name == "" or set[name] then
+        return
+    end
+    set[name] = true
+    list[#list + 1] = name
+end
+
+local function AddManagedBundle(set, list, bundle)
+    if type(bundle) ~= "table" then
+        return
+    end
+    for name in pairs(bundle) do
+        AddManagedName(set, list, name)
+    end
+end
+
+function NS.GetManagedCVarNames()
+    if RT.managedCVarSet and RT.managedCVarList then
+        return RT.managedCVarSet, RT.managedCVarList
+    end
+    local set, list = {}, {}
+    if type(NS.MENU_GRAPHICS) == "table" then
+        for _, bundle in pairs(NS.MENU_GRAPHICS) do
+            AddManagedBundle(set, list, bundle)
+        end
+    end
+    if type(NS.FEATURES) == "table" then
+        for i = 1, #NS.FEATURES do
+            local feature = NS.FEATURES[i]
+            if feature then
+                AddManagedBundle(set, list, feature.ultimate)
+                AddManagedBundle(set, list, feature.balance)
+                AddManagedBundle(set, list, feature.low)
+                AddManagedBundle(set, list, feature.off)
+                if type(feature.offByBase) == "table" then
+                    for _, bundle in pairs(feature.offByBase) do
+                        AddManagedBundle(set, list, bundle)
+                    end
+                end
+            end
+        end
+    end
+    AddManagedBundle(set, list, NS.SAFE_LIGHTING_RESET)
+    AddManagedBundle(set, list, NS.FALLBACK_CVARS)
+    AddManagedBundle(set, list, NS.OUTLINE_ON)
+    AddManagedBundle(set, list, NS.OUTLINE_OFF)
+    AddManagedName(set, list, "graphicsQuality")
+    AddManagedName(set, list, "RAIDgraphicsQuality")
+    AddManagedName(set, list, "SoftTargetIconGameObject")
+    AddManagedName(set, list, "SoftTargetIconInteract")
+    AddManagedName(set, list, "SoftTargetInteract")
+    AddManagedName(set, list, "SoftTargetInteractRange")
+    AddManagedName(set, list, "SoftTargetInteractArc")
+    AddManagedName(set, list, "SoftTargetInteractOnlyInRange")
+    AddManagedName(set, list, "SoftTargetNameplateInteract")
+    RT.managedCVarSet = set
+    RT.managedCVarList = list
+    return set, list
+end
+
+-- Snapshot live engine values once before this addon rewrites them.
+function NS.CaptureEngineBackup(force)
+    if not NS.db or NS.InCombat() then
+        return false
+    end
+    if type(NS.db.engineBackup) ~= "table" then
+        NS.db.engineBackup = {}
+    end
+    local backup = NS.db.engineBackup
+    if not force and next(backup) ~= nil then
+        return false
+    end
+    local _, list = NS.GetManagedCVarNames()
+    for i = 1, #list do
+        local name = list[i]
+        if force or backup[name] == nil then
+            if CVarExists(name) then
+                local value, status = CVarGet(name)
+                if status == "ok" and value ~= nil then
+                    backup[name] = tostring(value)
+                end
+            else
+                RT.missingCVars[name] = true
+            end
+        end
+    end
+    NS.SyncSavedVariables()
+    return true
+end
+
+function NS.RestoreEngineBackup()
+    if NS.InCombat() then
+        NS.QueueRestore()
+        return false
+    end
+    local backup = NS.db and NS.db.engineBackup
+    local restored = false
+    if type(backup) == "table" then
+        for name, value in pairs(backup) do
+            if NS.SetCVarIfChanged(name, value) then
+                restored = true
+            end
+        end
+    end
+    if NS.SAFE_LIGHTING_RESET then
+        NS.ApplyCVarBundle(NS.SAFE_LIGHTING_RESET)
+    end
+    return restored
+end
+
+function NS.SanitizeCustomCVars()
+    local db = NS.db
+    if not db or type(db.customCVars) ~= "table" then
+        return
+    end
+    local lighting = NS.SAFE_LIGHTING_RESET
+    local protected = NS.PRESET_PROTECTED_CVARS
+    for name, value in pairs(db.customCVars) do
+        local drop = false
+        if type(name) ~= "string" or name == "" then
+            drop = true
+        elseif lighting and lighting[name] ~= nil then
+            drop = true
+        elseif protected and protected[name] then
+            -- Soft-target icons, outline mode, and renderScale are not custom overrides.
+            drop = true
+        elseif tonumber(value) == nil then
+            drop = true
+        elseif not NS.InCombat() and not CVarExists(name) then
+            RT.missingCVars[name] = true
+            drop = true
+        end
+        if drop then
+            db.customCVars[name] = nil
+        end
+    end
+    NS.SyncSavedVariables()
+end
+
+-- Diff-only writes. Existence is verified before any SetCVar call.
 function NS.SetCVarIfChanged(name, value)
-    if value == nil or IsSecret(value) or missingCVars[name] then
+    if type(name) ~= "string" or name == "" or value == nil or NS.IsSecret(value) or RT.missingCVars[name] then
+        return false
+    end
+    -- renderScale (and aliases) stay under the user's display control.
+    if NS.PRESET_PROTECTED_CVARS and NS.PRESET_PROTECTED_CVARS[name]
+        and (name == "renderScale" or name == "RaidRenderScale") then
+        return false
+    end
+    if not CVarExists(name) then
+        RT.missingCVars[name] = true
         return false
     end
     value = ResolveTargetValue(name, value)
+    -- Never let horizonStart meet/exceed farclip (strips zone atmospheric fog).
+    if NS.SanitizeFogCVar then
+        value = NS.SanitizeFogCVar(name, value)
+    end
     local current, status = CVarGet(name)
-    if InCombat() then
+    if NS.InCombat() then
         if status ~= "ok" or not ValuesMatch(current, value) then
-            pendingApply = true
+            NS.QueueApply()
         end
         return false
     end
     if status == "secret" then
+        -- Exists, but the live value is secret: write once without compare.
         return CVarSet(name, value)
     end
     if status ~= "ok" then
-        if not CVarExists(name) then
-            missingCVars[name] = true
-        end
         return false
     end
-    if ValuesMatch(current, value) then
+    if ValuesMatch(current, value) or tostring(current) == tostring(value) then
         return false
     end
     local wrote = CVarSet(name, value)
@@ -230,12 +408,16 @@ function NS.SetCVarIfChanged(name, value)
         if nv and nf and nv > nf then
             local after, afterStatus = CVarGet(name)
             if afterStatus == "ok" and not ValuesMatch(after, value) then
-                rejectedMaxCVars[name] = true
+                RT.rejectedMaxCVars[name] = true
                 if not ValuesMatch(after, fallback) then
                     wrote = CVarSet(name, fallback) or wrote
                 end
             end
         end
+    end
+    -- After farclip changes, pull horizonStart back under the new ceiling if needed.
+    if wrote and (name == "farclip" or name == "RAIDfarclip") and NS.EnsureFogRatio then
+        NS.EnsureFogRatio()
     end
     return wrote
 end
@@ -250,7 +432,7 @@ function NS.GetCVarNumber(name, fallback)
     local val, status = CVarGet(name)
     if status == "ok" then
         local n = tonumber(val)
-        if n and not IsSecret(n) then
+        if n and not NS.IsSecret(n) then
             return n
         end
     end
@@ -268,20 +450,43 @@ function NS.SetCustomCVar(name, value, raidName)
     if not NS.db then
         return
     end
+    if type(name) ~= "string" or name == "" then
+        return
+    end
+    if not CVarExists(name) then
+        RT.missingCVars[name] = true
+        return
+    end
+    if raidName and type(raidName) == "string" and raidName ~= "" and not CVarExists(raidName) then
+        RT.missingCVars[raidName] = true
+        raidName = nil
+    end
     local n = tonumber(value)
     if n == nil then
         return
+    end
+    if NS.SanitizeFogCVar then
+        n = tonumber(NS.SanitizeFogCVar(name, n)) or n
     end
     NS.SnapshotPresetToCustom()
     NS.db.customCVars = NS.db.customCVars or {}
     NS.db.customCVars[name] = n
     if raidName then
-        NS.db.customCVars[raidName] = n
+        local raidVal = n
+        if NS.SanitizeFogCVar then
+            raidVal = tonumber(NS.SanitizeFogCVar(raidName, n)) or n
+        end
+        NS.db.customCVars[raidName] = raidVal
     end
+    NS.SyncSavedVariables()
     if NS.db.enabled then
         NS.SetCVarIfChanged(name, n)
         if raidName then
-            NS.SetCVarIfChanged(raidName, n)
+            NS.SetCVarIfChanged(raidName, NS.db.customCVars[raidName])
+        end
+        if (name == "farclip" or name == "horizonStart" or raidName == "RAIDfarclip" or raidName == "RAIDhorizonStart")
+            and NS.EnsureFogRatio then
+            NS.EnsureFogRatio()
         end
     end
     NS.RefreshOptions()
@@ -292,22 +497,15 @@ function NS.ApplyCustomCVars()
     if not db or db.profile ~= "custom" or type(db.customCVars) ~= "table" then
         return
     end
-    -- Never let saved custom CVars re-enable bloom / glow that SAFE_LIGHTING_RESET
-    -- is meant to kill (Mount Hyjal outdoor clipping artifacts).
-    local lighting = NS.SAFE_LIGHTING_RESET
+    NS.SanitizeCustomCVars()
     for name, val in pairs(db.customCVars) do
-        if lighting and lighting[name] ~= nil then
-            db.customCVars[name] = nil
-        else
-            NS.SetCVarIfChanged(name, val)
-        end
+        NS.SetCVarIfChanged(name, val)
     end
 end
 
-local bundlePlan = {}
 
 local function BundlePlan(bundle)
-    local plan = bundlePlan[bundle]
+    local plan = RT.bundlePlan[bundle]
     if plan then
         return plan
     end
@@ -321,14 +519,18 @@ local function BundlePlan(bundle)
         end
     end
     plan = { sliders, raw }
-    bundlePlan[bundle] = plan
+    RT.bundlePlan[bundle] = plan
     return plan
 end
 
-function NS.ApplyCVarBundle(bundle, skipMap)
+function NS.ApplyCVarBundle(bundle, skipMap, allowProtected)
     if not bundle then
         return false
     end
+    if NS.SanitizeFogBundle then
+        NS.SanitizeFogBundle(bundle)
+    end
+    local protected = (not allowProtected) and NS.PRESET_PROTECTED_CVARS or nil
     -- Pass 1 writes menu slider CVars so their engine callbacks run before
     -- pass 2 writes the raw CVars those callbacks would otherwise reset.
     local plan = BundlePlan(bundle)
@@ -336,21 +538,29 @@ function NS.ApplyCVarBundle(bundle, skipMap)
     local wroteSlider = false
     for i = 1, #sliderNames do
         local name = sliderNames[i]
-        if not (skipMap and skipMap[name]) and NS.SetCVarIfChanged(name, bundle[name]) then
-            wroteSlider = true
+        local value = bundle[name]
+        if value ~= nil and not (skipMap and skipMap[name]) and not (protected and protected[name]) then
+            if NS.SetCVarIfChanged(name, value) then
+                wroteSlider = true
+            end
         end
     end
     for i = 1, #rawNames do
         local name = rawNames[i]
-        if not (skipMap and skipMap[name]) then
-            NS.SetCVarIfChanged(name, bundle[name])
+        local value = bundle[name]
+        if value ~= nil and not (skipMap and skipMap[name]) and not (protected and protected[name]) then
+            NS.SetCVarIfChanged(name, value)
         end
+    end
+    if NS.EnsureFogRatio then
+        NS.EnsureFogRatio()
     end
     return wroteSlider
 end
 
 function NS.ApplyMenuGraphics(profile, skipFeatures)
-    return NS.ApplyCVarBundle(NS.MENU_GRAPHICS[profile], skipFeatures and NS.FEATURE_CVARS or nil)
+    -- Soft-target icons + outline mode are never part of preset menu writes.
+    return NS.ApplyCVarBundle(NS.MENU_GRAPHICS[profile], skipFeatures and NS.FEATURE_CVARS or nil, false)
 end
 
 function NS.ApplyGraphicsQuality(profile)
@@ -373,8 +583,8 @@ function NS.ApplySoftTargetIcons()
     if not db then
         return
     end
-    if InCombat() then
-        pendingApply = true
+    if NS.InCombat() then
+        NS.QueueApply()
         return
     end
     NS.SetCVarIfChanged("SoftTargetIconGameObject", db.showSoftTargetObjectIcons and 1 or 0)
@@ -386,8 +596,8 @@ function NS.ApplySoftTargetCVars()
     if not db then
         return
     end
-    if InCombat() then
-        pendingApply = true
+    if NS.InCombat() then
+        NS.QueueApply()
         return
     end
     local want = db.enabled and (db.herbSparkles or db.oreSparkles or db.questObjectSparkles)
@@ -418,68 +628,62 @@ function NS.ApplyGathering()
     end
 end
 
-local outlineTicker
-local outlineQuiet = 0
-local outlineNames = {}
-for name in pairs(OUTLINE_OFF) do
-    outlineNames[#outlineNames + 1] = name
-end
-
 local function StopOutlineTicker()
-    if outlineTicker then
-        outlineTicker:Cancel()
-        outlineTicker = nil
+    if RT.outlineTicker then
+        RT.outlineTicker:Cancel()
+        RT.outlineTicker = nil
     end
 end
 
 local function StartOutlineTicker()
-    if outlineTicker or not (C_Timer and C_Timer.NewTicker) then
+    if RT.outlineTicker or not (C_Timer and C_Timer.NewTicker) then
         return
     end
-    outlineTicker = C_Timer.NewTicker(OUTLINE_FAST, function()
+    RT.outlineTicker = C_Timer.NewTicker(RT.outlineFast, function()
         NS.PulseOutline()
     end)
 end
 
 function NS.PulseOutline()
-    if InCombat() then
+    if NS.InCombat() then
         return
     end
     local busy = false
-    for i = 1, #outlineNames do
-        local name = outlineNames[i]
-        if not missingCVars[name] and not unwritableOutline[name] then
-            local value = OUTLINE_OFF[name]
+    for i = 1, #RT.outlineNames do
+        local name = RT.outlineNames[i]
+        if not RT.missingCVars[name] and not RT.unwritableOutline[name] then
+            local value = NS.OUTLINE_OFF[name]
             local live, status = CVarGet(name)
             if status == "secret" then
                 -- Leave this CVar alone until its value can be read.
             elseif status ~= "ok" then
                 if not CVarExists(name) then
-                    missingCVars[name] = true
+                    RT.missingCVars[name] = true
                 else
-                    unwritableOutline[name] = true
+                    RT.unwritableOutline[name] = true
                 end
             elseif not ValuesMatch(live, value) then
                 busy = true
-                if not CVarSet(name, value) then
-                    unwritableOutline[name] = true
+                NS.SetCVarIfChanged(name, value)
+                if RT.missingCVars[name] then
+                    RT.unwritableOutline[name] = true
                 else
                     local after, afterStatus = CVarGet(name)
                     if afterStatus == "ok" and not ValuesMatch(after, value) then
-                        unwritableOutline[name] = true
+                        RT.unwritableOutline[name] = true
                     end
                 end
             end
         end
     end
-    if not outlineTicker then
+    if not RT.outlineTicker then
         return
     end
     if busy then
-        outlineQuiet = 0
+        RT.outlineQuiet = 0
     else
-        outlineQuiet = outlineQuiet + 1
-        if outlineQuiet >= 4 then
+        RT.outlineQuiet = RT.outlineQuiet + 1
+        if RT.outlineQuiet >= 4 then
             StopOutlineTicker()
         end
     end
@@ -491,7 +695,7 @@ function NS.SyncOutlineSuppressor()
     -- quest-giver sparkle. Hold High outline mode and the loot-sparkle flag off.
     local want = db and db.enabled and not db.questItemSparkles
     if want then
-        outlineQuiet = 0
+        RT.outlineQuiet = 0
         StartOutlineTicker()
         NS.PulseOutline()
     else
@@ -507,13 +711,14 @@ function NS.ApplySparkleCVars()
     if not db then
         return
     end
-    if InCombat() then
-        pendingApply = true
+    if NS.InCombat() then
+        NS.QueueApply()
         NS.SyncOutlineSuppressor()
         return
     end
-    local bundle = (db.enabled and db.questItemSparkles) and OUTLINE_ON or OUTLINE_OFF
-    NS.ApplyCVarBundle(bundle)
+    local bundle = (db.enabled and db.questItemSparkles) and NS.OUTLINE_ON or NS.OUTLINE_OFF
+    -- Outline CVars are owned by the sparkle toggle, not by presets.
+    NS.ApplyCVarBundle(bundle, nil, true)
     NS.SyncOutlineSuppressor()
 end
 
@@ -521,8 +726,8 @@ function NS.ApplyFeature(def)
     if not def then
         return false
     end
-    if InCombat() then
-        pendingApply = true
+    if NS.InCombat() then
+        NS.QueueApply()
         return false
     end
     local intensity = NS.GetFeatureIntensity(def.key)
@@ -544,8 +749,6 @@ function NS.ApplyAllFeatures()
     return wroteSlider
 end
 
-local tintLayer
-local tintTexture
 
 function NS.ApplyTint()
     local db = NS.db
@@ -555,26 +758,27 @@ function NS.ApplyTint()
     local entry = (db and db.enabled and tints and tintIndex > 0 and strength > 0) and tints[tintIndex] or nil
     local color = entry and entry.color or nil
     if not color then
-        if tintLayer then
-            tintLayer:Hide()
+        if RT.tintLayer then
+            RT.tintLayer:Hide()
         end
         return
     end
-    if not tintLayer then
+    if not RT.tintLayer then
         local parent = WorldFrame or UIParent
-        tintLayer = CreateFrame("Frame", nil, parent)
-        tintLayer:SetAllPoints()
-        tintLayer:SetFrameStrata("BACKGROUND")
-        tintTexture = tintLayer:CreateTexture(nil, "BACKGROUND")
-        tintTexture:SetAllPoints()
-        tintTexture:SetBlendMode("MOD")
+        RT.tintLayer = CreateFrame("Frame", nil, parent)
+        RT.tintLayer:SetAllPoints()
+        RT.tintLayer:SetFrameStrata("BACKGROUND")
+        RT.tintTexture = RT.tintLayer:CreateTexture(nil, "BACKGROUND")
+        RT.tintTexture:SetAllPoints()
+        RT.tintTexture:SetBlendMode("MOD")
+        NS.UI.tintLayer = RT.tintLayer
     end
     local factor = math.max(0, math.min(1, strength / 100))
     local r = 1 - factor * (1 - color[1])
     local g = 1 - factor * (1 - color[2])
     local b = 1 - factor * (1 - color[3])
-    tintTexture:SetColorTexture(r, g, b, 1)
-    tintLayer:Show()
+    RT.tintTexture:SetColorTexture(r, g, b, 1)
+    RT.tintLayer:Show()
 end
 
 function NS.SetTint(tintIndex, silent)
@@ -634,16 +838,16 @@ function NS.ResetTint(silent)
 end
 
 local function CancelReapplyTimer()
-    if reapplyTimer then
-        reapplyTimer:Cancel()
-        reapplyTimer = nil
+    if RT.reapplyTimer then
+        RT.reapplyTimer:Cancel()
+        RT.reapplyTimer = nil
     end
 end
 
 local function CancelSettleTimer()
-    if settleTimer then
-        settleTimer:Cancel()
-        settleTimer = nil
+    if RT.settleTimer then
+        RT.settleTimer:Cancel()
+        RT.settleTimer = nil
     end
 end
 
@@ -652,10 +856,8 @@ function NS.ApplyAll(full)
     if not db or not db.enabled then
         CancelReapplyTimer()
         CancelSettleTimer()
-        -- Clear bloom/glow left behind so outdoor clipping does not persist after disable.
-        if not InCombat() and NS.SAFE_LIGHTING_RESET then
-            NS.ApplyCVarBundle(NS.SAFE_LIGHTING_RESET)
-        end
+        -- Restore the pre-addon engine snapshot, then keep bloom/glow pinned safe.
+        NS.RestoreEngineBackup()
         NS.ApplyTint()
         NS.SyncOutlineSuppressor()
         NS.ApplySoftTargetCVars()
@@ -665,10 +867,13 @@ function NS.ApplyAll(full)
         return false
     end
     NS.ApplyTint()
-    if InCombat() then
-        pendingApply = true
+    if NS.InCombat() then
+        NS.QueueApply()
         return false
     end
+    -- Capture live values once before this addon rewrites them.
+    NS.CaptureEngineBackup(false)
+    NS.SanitizeCustomCVars()
     local profile = db.profile
     if not (NS.VALID_PROFILES and NS.VALID_PROFILES[profile]) then
         profile = "ultimate"
@@ -710,29 +915,171 @@ function NS.ApplyAll(full)
     if NS.Sparkles and NS.Sparkles.Refresh then
         NS.Sparkles.Refresh()
     end
-    initialApplyDone = true
+    RT.initialApplyDone = true
     return wroteMaster
 end
 
-local reapplyLeft = 0
 
 local function ScheduleReapply()
-    reapplyLeft = 2
+    RT.reapplyLeft = 2
     CancelReapplyTimer()
     if not (C_Timer and C_Timer.NewTimer) then
         return
     end
     local function Fire()
-        reapplyTimer = nil
+        RT.reapplyTimer = nil
         local wroteMaster = NS.ApplyAll(true)
-        if wroteMaster and reapplyLeft > 0 then
-            reapplyLeft = reapplyLeft - 1
-            reapplyTimer = C_Timer.NewTimer(0.35, Fire)
+        if wroteMaster and RT.reapplyLeft > 0 then
+            RT.reapplyLeft = RT.reapplyLeft - 1
+            RT.reapplyTimer = C_Timer.NewTimer(0.35, Fire)
         else
-            reapplyLeft = 0
+            RT.reapplyLeft = 0
         end
     end
-    reapplyTimer = C_Timer.NewTimer(0.4, Fire)
+    RT.reapplyTimer = C_Timer.NewTimer(0.4, Fire)
+end
+
+-- Combat-deferred CVar apply / restore via XiusCore CombatGate (no local REGEN listener).
+function NS.QueueApply()
+    NS.DeferCombat("xmg-apply", function()
+        if not NS.db or not NS.db.enabled then
+            return
+        end
+        if NS.ApplyAll(true) then
+            ScheduleReapply()
+        end
+    end)
+end
+
+function NS.QueueRestore()
+    NS.DeferCombat("xmg-restore", function()
+        if NS.db and NS.db.enabled then
+            return
+        end
+        NS.RestoreEngineBackup()
+        NS.ApplyTint()
+        NS.ApplySoftTargetCVars()
+    end)
+end
+
+-- Keep live horizonStart below live farclip (no Brightness / Contrast / gamma writes).
+function NS.EnsureFogRatio()
+    if not NS.db or not NS.db.enabled or NS.InCombat() then
+        return false
+    end
+    if not NS.SafeHorizonStart then
+        return false
+    end
+    local function LiveNumber(name)
+        local val, status = CVarGet(name)
+        if status ~= "ok" then
+            return nil
+        end
+        local n = tonumber(val)
+        if n and not NS.IsSecret(n) then
+            return n
+        end
+        return nil
+    end
+    local wrote = false
+    local farclip = LiveNumber("farclip")
+    local horizonStart = LiveNumber("horizonStart")
+    if farclip and horizonStart then
+        local safe = NS.SafeHorizonStart(farclip, horizonStart)
+        if safe and not ValuesMatch(safe, horizonStart) then
+            if CVarSet("horizonStart", safe) then
+                wrote = true
+            end
+        end
+    end
+    local raidFar = LiveNumber("RAIDfarclip") or farclip
+    local raidStart = LiveNumber("RAIDhorizonStart") or horizonStart
+    if raidFar and raidStart then
+        local safeRaid = NS.SafeHorizonStart(raidFar, raidStart)
+        if safeRaid and not ValuesMatch(safeRaid, raidStart) then
+            if CVarSet("RAIDhorizonStart", safeRaid) then
+                wrote = true
+            end
+        end
+    end
+    -- Pin bloom off; never touch Brightness / Contrast / Gamma.
+    if NS.SAFE_LIGHTING_RESET and NS.SAFE_LIGHTING_RESET.ffxGlow ~= nil then
+        local glow = LiveNumber("ffxGlow")
+        local want = NS.SAFE_LIGHTING_RESET.ffxGlow
+        if glow == nil or not ValuesMatch(glow, want) then
+            if CVarSet("ffxGlow", want) then
+                wrote = true
+            end
+        end
+    end
+    return wrote
+end
+
+-- Lightweight fog/view re-sync after zone borders — SetCVar nudge, never RestartGx.
+function NS.ResyncFogDistances(forceNudge)
+    if not NS.db or not NS.db.enabled then
+        return false
+    end
+    if NS.InCombat() then
+        NS.DeferCombat("xmg-fog", function()
+            NS.ResyncFogDistances(true)
+        end)
+        return false
+    end
+    if not NS.GetActiveFogTargets then
+        return NS.EnsureFogRatio()
+    end
+    local targets = NS.GetActiveFogTargets()
+    local wrote = false
+    local names = (NS.Fog and NS.Fog.NAMES) or {
+        "farclip", "RAIDfarclip", "horizonClip", "RAIDhorizonClip", "horizonStart", "RAIDhorizonStart",
+    }
+    for i = 1, #names do
+        local name = names[i]
+        local target = targets[name]
+        if target ~= nil then
+            local live, status = CVarGet(name)
+            local drifted = status ~= "ok" or not ValuesMatch(live, target)
+            if drifted then
+                if NS.SetCVarIfChanged(name, target) then
+                    wrote = true
+                end
+            elseif forceNudge and (name == "farclip" or name == "RAIDfarclip") then
+                -- Re-assert farclip so the client refreshes horizon fog blending without gxRestart.
+                if CVarSet(name, target) then
+                    wrote = true
+                end
+            end
+        end
+    end
+    if NS.EnsureFogRatio() then
+        wrote = true
+    end
+    return wrote
+end
+
+function NS.ScheduleFogResync()
+    if not NS.db or not NS.db.enabled then
+        return
+    end
+    RT.fogSyncGen = (RT.fogSyncGen or 0) + 1
+    local gen = RT.fogSyncGen
+    local delay = (NS.Fog and NS.Fog.ZONE_DEBOUNCE) or 0.25
+    if RT.fogTimer then
+        RT.fogTimer:Cancel()
+        RT.fogTimer = nil
+    end
+    if not (C_Timer and C_Timer.After) then
+        NS.ResyncFogDistances(true)
+        return
+    end
+    RT.fogTimer = C_Timer.After(delay, function()
+        RT.fogTimer = nil
+        if gen ~= RT.fogSyncGen then
+            return
+        end
+        NS.ResyncFogDistances(true)
+    end)
 end
 
 -- Forever continues loading server/default CVars up to ~4 seconds after login.
@@ -742,8 +1089,8 @@ local function ScheduleLoginSettle()
     if not (C_Timer and C_Timer.NewTimer) then
         return
     end
-    settleTimer = C_Timer.NewTimer(LOGIN_SETTLE_SECONDS, function()
-        settleTimer = nil
+    RT.settleTimer = C_Timer.NewTimer(RT.loginSettleSeconds, function()
+        RT.settleTimer = nil
         if NS.db and NS.db.enabled then
             if NS.ApplyAll(true) then
                 ScheduleReapply()
@@ -763,6 +1110,7 @@ function NS.ApplySettings(a, b)
             NS.InitDB()
         end
     end
+    NS.SyncSavedVariables()
     if NS.ApplyAll(true) then
         ScheduleReapply()
     end
@@ -805,11 +1153,15 @@ function NS.ApplySingleFeature(key)
             NS.db.customCVars[name] = nil
         end
     end
-    if not initialApplyDone or pendingApply then
+    if not RT.initialApplyDone then
         NS.ApplySettings(true)
         return
     end
     if NS.db and NS.db.enabled then
+        if NS.InCombat() then
+            NS.QueueApply()
+            return
+        end
         if NS.ApplyFeature(feature) then
             if NS.SAFE_LIGHTING_RESET then
                 NS.ApplyCVarBundle(NS.SAFE_LIGHTING_RESET)
@@ -817,11 +1169,13 @@ function NS.ApplySingleFeature(key)
             if C_Timer and C_Timer.After then
                 -- Re-assert raw CVars after the engine's slider callback settles.
                 C_Timer.After(0.2, function()
-                    if NS.db and NS.db.enabled and not InCombat() then
+                    if NS.db and NS.db.enabled and not NS.InCombat() then
                         NS.ApplyFeature(feature)
                         if NS.SAFE_LIGHTING_RESET then
                             NS.ApplyCVarBundle(NS.SAFE_LIGHTING_RESET)
                         end
+                    elseif NS.db and NS.db.enabled then
+                        NS.QueueApply()
                     end
                 end)
             end
@@ -840,11 +1194,11 @@ function NS.SetProfile(profile, silent)
     NS.db.baseProfile = profile
     NS.db.enabled = true
     NS.db.customCVars = {}
+    NS.SyncSavedVariables()
     if profile == "defaults" or profile == "potato" then
         NS.db.tint = 0
     end
-    local hadInteractIcons = NS.db.showSoftTargetInteractIcons
-    NS.db.showSoftTargetInteractIcons = false
+    -- Soft-target icon toggles are independent of presets and are never cleared here.
     local list = NS.FEATURES
     for i = 1, #list do
         local key = list[i].key
@@ -868,14 +1222,18 @@ function NS.SetProfile(profile, silent)
                 NS.db[key] = true
                 NS.db.intensity[key] = "low"
             end
-        else
-            if key == "volumeFog" or key == "sunShafts" then
+        elseif profile == "balance" then
+            if key == "volumeFog" or key == "sunShafts" or key == "maxStreaming" then
                 NS.db[key] = false
                 NS.db.intensity[key] = "off"
             else
                 NS.db[key] = true
-                NS.db.intensity[key] = profile
+                NS.db.intensity[key] = "balance"
             end
+        else
+            -- Ultimate: every graphics feature at its Forever ceiling.
+            NS.db[key] = true
+            NS.db.intensity[key] = "ultimate"
         end
     end
     if NS.ApplyAll(true) then
@@ -887,13 +1245,13 @@ function NS.SetProfile(profile, silent)
     if not silent then
         NS.Print(NS.PresetChatName(profile) .. " Graphics Applied")
     end
-    if hadInteractIcons then
-        NS.SyncReloadFlag()
-        NS.PromptReload()
-    end
 end
 
 function NS.RestartGraphics()
+    if NS.InCombat and NS.InCombat() then
+        NS.Print("Leave combat before restarting the graphics engine.")
+        return
+    end
     if ConsoleExec then
         pcall(ConsoleExec, "gxRestart")
         NS.Print("Graphics engine restarted.")
@@ -904,23 +1262,24 @@ function NS.ToggleEnabled()
     NS.db.enabled = not NS.db.enabled
     NS.SyncProtectWatch()
     NS.SyncOutlineSuppressor()
+    NS.SyncSavedVariables()
     if NS.db.enabled then
         if NS.ApplyAll(true) then
             ScheduleReapply()
         end
         NS.Print("On.")
     else
-        pendingApply = false
+        -- Cancel a deferred apply by replacing it with a no-op; restore still runs.
+        NS.DeferCombat("xmg-apply", function() end)
         CancelReapplyTimer()
         CancelSettleTimer()
-        if not InCombat() and NS.SAFE_LIGHTING_RESET then
-            NS.ApplyCVarBundle(NS.SAFE_LIGHTING_RESET)
-        end
+        NS.RestoreEngineBackup()
         NS.ApplyTint()
+        NS.ApplySoftTargetCVars()
         if NS.Sparkles and NS.Sparkles.Refresh then
             NS.Sparkles.Refresh()
         end
-        NS.Print("Off. Bloom/glow reset; other graphics stay as last applied.")
+        NS.Print("Off. Restored the graphics backup snapshot.")
     end
     if NS.Options and NS.Options.Refresh then
         NS.Options.Refresh()
@@ -967,14 +1326,17 @@ function NS.ToggleFeature(key, enabled)
             if checked then
                 NS.ApplySettings(true)
             else
-                pendingApply = false
+                NS.DeferCombat("xmg-apply", function() end)
                 CancelReapplyTimer()
                 CancelSettleTimer()
+                NS.RestoreEngineBackup()
                 NS.ApplyTint()
+                NS.ApplySoftTargetCVars()
                 if NS.Sparkles and NS.Sparkles.Refresh then
                     NS.Sparkles.Refresh()
                 end
             end
+            NS.SyncSavedVariables()
         end
         NS.RefreshOptions()
         return
@@ -1010,13 +1372,13 @@ function NS.CaptureReloadBaseline()
     for key in pairs(NS.RELOAD_OPTIONS) do
         NS.reloadBaseline[key] = NS.db[key] and true or false
     end
-    reloadPending = false
+    RT.reloadPending = false
 end
 
 function NS.SyncReloadFlag()
     local baseline = NS.reloadBaseline
     if not baseline or not NS.db or not NS.RELOAD_OPTIONS then
-        reloadPending = false
+        RT.reloadPending = false
         return
     end
     local pending = false
@@ -1026,11 +1388,9 @@ function NS.SyncReloadFlag()
             break
         end
     end
-    reloadPending = pending
+    RT.reloadPending = pending
 end
 
-local reloadParts = {}
-local reloadLines = {}
 
 local function ReloadSignature()
     if not NS.db or not NS.RELOAD_OPTIONS then
@@ -1039,23 +1399,23 @@ local function ReloadSignature()
     local count = 0
     for key in pairs(NS.RELOAD_OPTIONS) do
         count = count + 1
-        reloadParts[count] = key .. "=" .. (NS.db[key] and "1" or "0")
+        RT.reloadParts[count] = key .. "=" .. (NS.db[key] and "1" or "0")
     end
-    for i = count + 1, #reloadParts do
-        reloadParts[i] = nil
+    for i = count + 1, #RT.reloadParts do
+        RT.reloadParts[i] = nil
     end
-    table.sort(reloadParts)
-    return table.concat(reloadParts, "|")
+    table.sort(RT.reloadParts)
+    return table.concat(RT.reloadParts, "|")
 end
 
 function NS.PromptReload()
     NS.SyncReloadFlag()
-    if not reloadPending then
-        reloadAsked = nil
+    if not RT.reloadPending then
+        RT.reloadAsked = nil
         return
     end
     local signature = ReloadSignature()
-    if signature == reloadAsked then
+    if signature == RT.reloadAsked then
         return
     end
     local dialogInfo = StaticPopupDialogs and StaticPopupDialogs["XIUSMAXGRAPHICS_RELOAD"]
@@ -1068,20 +1428,20 @@ function NS.PromptReload()
         local now = NS.db[key] and true or false
         if now ~= baseline[key] then
             count = count + 1
-            reloadLines[count] = label .. " (" .. (now and "on" or "off") .. ")"
+            RT.reloadLines[count] = label .. " (" .. (now and "on" or "off") .. ")"
         end
     end
-    for i = count + 1, #reloadLines do
-        reloadLines[i] = nil
+    for i = count + 1, #RT.reloadLines do
+        RT.reloadLines[i] = nil
     end
-    table.sort(reloadLines)
+    table.sort(RT.reloadLines)
     local body = "A UI reload is required before this change finishes."
     if count > 0 then
-        body = body .. "\n\n" .. table.concat(reloadLines, "\n")
+        body = body .. "\n\n" .. table.concat(RT.reloadLines, "\n")
     end
     body = body .. "\n\nReload now?"
     dialogInfo.text = body
-    reloadAsked = signature
+    RT.reloadAsked = signature
     if StaticPopup_Visible and StaticPopup_Visible("XIUSMAXGRAPHICS_RELOAD") then
         if StaticPopup_FindVisible then
             local dialog = StaticPopup_FindVisible("XIUSMAXGRAPHICS_RELOAD")
@@ -1103,8 +1463,10 @@ function NS.RefreshOptions()
     end
 end
 
-SLASH_XIUSMAXGRAPHICS1 = "/xmg"
-SLASH_XIUSMAXGRAPHICS2 = "/xiusmax"
+SLASH_XIUSMAXGRAPHICS1 = "/xgfx"
+-- Legacy aliases stay bound silently so old macros keep working.
+SLASH_XIUSMAXGRAPHICS2 = "/xmg"
+SLASH_XIUSMAXGRAPHICS3 = "/xiusmax"
 SlashCmdList.XIUSMAXGRAPHICS = function(msg)
     if not NS.db then
         NS.InitDB()
@@ -1116,6 +1478,7 @@ SlashCmdList.XIUSMAXGRAPHICS = function(msg)
     if msg == "on" or msg == "enable" then
         NS.db.enabled = true
         NS.SyncProtectWatch()
+        NS.SyncSavedVariables()
         if NS.ApplyAll(true) then
             ScheduleReapply()
         end
@@ -1123,16 +1486,19 @@ SlashCmdList.XIUSMAXGRAPHICS = function(msg)
         NS.RefreshOptions()
     elseif msg == "off" or msg == "disable" then
         NS.db.enabled = false
-        pendingApply = false
+        NS.DeferCombat("xmg-apply", function() end)
         CancelReapplyTimer()
         CancelSettleTimer()
+        NS.RestoreEngineBackup()
         NS.ApplyTint()
+        NS.ApplySoftTargetCVars()
         NS.SyncProtectWatch()
         NS.SyncOutlineSuppressor()
+        NS.SyncSavedVariables()
         if NS.Sparkles and NS.Sparkles.Refresh then
             NS.Sparkles.Refresh()
         end
-        NS.Print("Off.")
+        NS.Print("Off. Restored the graphics backup snapshot.")
         NS.RefreshOptions()
     elseif msg == "ultimate" or msg == "max" then
         NS.SetProfile("ultimate")
@@ -1242,12 +1608,14 @@ function XiusMaxGraphics_OnAddonCompartmentLeave()
     end
 end
 
-local events = CreateFrame("Frame")
+NS.UI.events = NS.UI.events or CreateFrame("Frame")
+local events = NS.UI.events
 SafeRegister(events, "ADDON_LOADED")
 SafeRegister(events, "PLAYER_LOGIN")
 SafeRegister(events, "VARIABLES_LOADED")
 SafeRegister(events, "PLAYER_ENTERING_WORLD")
-SafeRegister(events, "PLAYER_REGEN_ENABLED")
+SafeRegister(events, "ZONE_CHANGED_NEW_AREA")
+-- PLAYER_REGEN_ENABLED is owned by XiusCore CombatGate; use NS.QueueApply / QueueRestore.
 
 function NS.SyncProtectWatch()
     local db = NS.db
@@ -1260,7 +1628,7 @@ end
 
 events:SetScript("OnEvent", function(_, event, arg1, arg2)
     if event == "ADDON_LOADED" then
-        if not IsSecret(arg1) and arg1 == ADDON then
+        if not NS.IsSecret(arg1) and arg1 == ADDON then
             NS.InitDB()
             SafeUnregister(events, "ADDON_LOADED")
         end
@@ -1268,13 +1636,19 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
         if not NS.db then
             NS.InitDB()
         end
+        -- Warm SecretValue / CombatGate once at login.
+        NS.Secrets()
+        NS.CombatGate()
+        if NS.SanitizeAllFogPresets then
+            NS.SanitizeAllFogPresets()
+        end
         NS.SyncProtectWatch()
         if NS.Options and NS.Options.RegisterSettings then
             NS.Options.RegisterSettings()
         end
         NS.CaptureReloadBaseline()
         ScheduleLoginSettle()
-        NS.Print("Loaded v" .. NS.VERSION .. ". Type |cffffd100/xmg|r for options.")
+        NS.Print("Loaded v" .. NS.VERSION .. ". Type |cffffd100/xgfx|r for options.")
     elseif event == "VARIABLES_LOADED" then
         if NS.db and NS.db.enabled then
             if NS.ApplyAll(true) then
@@ -1282,51 +1656,49 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
             end
         end
     elseif event == "PLAYER_ENTERING_WORLD" then
-        local isInitialLogin = not IsSecret(arg1) and arg1
-        local isReloadingUi = not IsSecret(arg2) and arg2
+        local isInitialLogin = not NS.IsSecret(arg1) and arg1
+        local isReloadingUi = not NS.IsSecret(arg2) and arg2
         if (isInitialLogin or isReloadingUi) and NS.db then
             if NS.ApplyAll(true) then
                 ScheduleReapply()
             end
             ScheduleLoginSettle()
+        elseif NS.db and NS.db.enabled then
+            -- Instance/world swaps also drift fog; lightweight re-sync (no gxRestart).
+            NS.ScheduleFogResync()
         end
-    elseif event == "PLAYER_REGEN_ENABLED" then
-        if pendingApply then
-            pendingApply = false
-            if NS.ApplyAll(true) then
-                ScheduleReapply()
-            end
-        end
-        if NS.Sparkles and NS.Sparkles.OnCombatEnd then
-            NS.Sparkles.OnCombatEnd()
+    elseif event == "ZONE_CHANGED_NEW_AREA" then
+        if NS.db and NS.db.enabled then
+            NS.ScheduleFogResync()
         end
     elseif event == "CVAR_UPDATE" then
         local db = NS.db
-        if not db or not db.enabled or applyingProtect then
+        -- applyingProtect is the re-entrancy guard (SetCVar from protect must not re-enter).
+        if not db or not db.enabled or RT.applyingProtect then
             return
         end
-        if IsSecret(arg1) or type(arg1) ~= "string" then
+        if NS.IsSecret(arg1) or type(arg1) ~= "string" then
             return
         end
         local lower = string.lower(arg1)
-        local isOutline = OUTLINE_WATCH[arg1] or OUTLINE_WATCH[lower]
-        if db.protect and (PROTECT_WATCH[arg1] or PROTECT_WATCH[lower]) then
-            if InCombat() then
-                pendingApply = true
+        local isOutline = NS.OUTLINE_WATCH[arg1] or NS.OUTLINE_WATCH[lower]
+        if db.protect and (NS.PROTECT_WATCH[arg1] or NS.PROTECT_WATCH[lower]) then
+            if NS.InCombat() then
+                NS.QueueApply()
                 return
             end
-            applyingProtect = true
+            RT.applyingProtect = true
             NS.ApplySparkleCVars()
             NS.ApplySoftTargetIcons()
-            applyingProtect = false
+            RT.applyingProtect = false
         elseif not db.questItemSparkles and isOutline then
-            if InCombat() then
-                pendingApply = true
+            if NS.InCombat() then
+                NS.QueueApply()
                 return
             end
-            applyingProtect = true
+            RT.applyingProtect = true
             NS.SyncOutlineSuppressor()
-            applyingProtect = false
+            RT.applyingProtect = false
         end
     end
 end)
