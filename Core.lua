@@ -33,6 +33,7 @@ NS._rt = NS._rt or {
     loginSettleSeconds = 4.35,
     applyingProtect = false,
     missingCVars = {},
+    readOnlyCVars = {},
     unwritableOutline = {},
     rejectedMaxCVars = {},
     managedCVarSet = nil,
@@ -131,14 +132,18 @@ local function CVarGet(name)
     return value, "ok"
 end
 
--- Existence only. Never call SetCVar for names that fail GetCVarInfo / GetCVarDefault / GetCVar.
+-- Existence + writability check. Never call SetCVar for missing, read-only, or user-locked CVars.
 local function CVarExists(name)
     if type(name) ~= "string" or name == "" or RT.missingCVars[name] then
         return false
     end
     if CV.GetInfo then
-        local ok, value, defaultValue = pcall(CV.GetInfo, name)
+        local ok, value, defaultValue, _, _, isLockedFromUser, _, isReadOnly = pcall(CV.GetInfo, name)
         if ok then
+            if (not NS.IsSecret(isReadOnly) and isReadOnly == true)
+                or (not NS.IsSecret(isLockedFromUser) and isLockedFromUser == true) then
+                RT.readOnlyCVars[name] = true
+            end
             if NS.IsSecret(value) or NS.IsSecret(defaultValue) then
                 return true
             end
@@ -163,12 +168,15 @@ local function CVarExists(name)
 end
 
 local function CVarSet(name, value)
-    if type(name) ~= "string" or name == "" or RT.missingCVars[name] or not CV.Set then
+    if type(name) ~= "string" or name == "" or RT.missingCVars[name] or RT.readOnlyCVars[name] or not CV.Set then
         return false
     end
-    -- Hard gate: never SetCVar on unsupported / renamed CVars.
+    -- Hard gate: never SetCVar on unsupported, renamed, read-only, or locked CVars.
     if not CVarExists(name) then
         RT.missingCVars[name] = true
+        return false
+    end
+    if RT.readOnlyCVars[name] then
         return false
     end
     value = tostring(value)
@@ -321,14 +329,49 @@ function NS.RestoreEngineBackup()
     end
     local backup = NS.db and NS.db.engineBackup
     local restored = false
-    if type(backup) == "table" then
+    if type(backup) == "table" and next(backup) ~= nil then
+        local sliderSet = NS.SLIDER_CVARS
+        -- Pass 1: master quality presets first so their callbacks settle before child CVars.
+        if backup.graphicsQuality ~= nil and NS.SetCVarIfChanged("graphicsQuality", backup.graphicsQuality) then
+            restored = true
+        end
+        if backup.RAIDgraphicsQuality ~= nil and NS.SetCVarIfChanged("RAIDgraphicsQuality", backup.RAIDgraphicsQuality) then
+            restored = true
+        end
+        -- Pass 2: menu slider CVars before raw CVars.
         for name, value in pairs(backup) do
-            if NS.SetCVarIfChanged(name, value) then
-                restored = true
+            if name ~= "graphicsQuality" and name ~= "RAIDgraphicsQuality" and sliderSet and sliderSet[name] then
+                if NS.SetCVarIfChanged(name, value) then
+                    restored = true
+                end
             end
         end
-    end
-    if NS.SAFE_LIGHTING_RESET then
+        -- Pass 3a: farclip before horizonStart so fog ratio checks see the restored farclip.
+        if backup.farclip ~= nil and NS.SetCVarIfChanged("farclip", backup.farclip) then
+            restored = true
+        end
+        if backup.RAIDfarclip ~= nil and NS.SetCVarIfChanged("RAIDfarclip", backup.RAIDfarclip) then
+            restored = true
+        end
+        -- Pass 3b: remaining raw CVars.
+        for name, value in pairs(backup) do
+            if name ~= "graphicsQuality" and name ~= "RAIDgraphicsQuality"
+                and name ~= "farclip" and name ~= "RAIDfarclip"
+                and not (sliderSet and sliderSet[name]) then
+                if NS.SetCVarIfChanged(name, value) then
+                    restored = true
+                end
+            end
+        end
+        -- Only apply safe lighting reset for lighting CVars that were not captured in backup.
+        if NS.SAFE_LIGHTING_RESET then
+            for name, value in pairs(NS.SAFE_LIGHTING_RESET) do
+                if backup[name] == nil then
+                    NS.SetCVarIfChanged(name, value)
+                end
+            end
+        end
+    elseif NS.SAFE_LIGHTING_RESET then
         NS.ApplyCVarBundle(NS.SAFE_LIGHTING_RESET)
     end
     return restored
@@ -610,10 +653,14 @@ function NS.ApplySoftTargetCVars()
         NS.SetCVarIfChanged("SoftTargetInteractArc", arc)
         NS.SetCVarIfChanged("SoftTargetInteractOnlyInRange", 1)
     else
-        -- Mode 3 is this addon's gather targeting. Put it back when sparkles are off.
-        local current, status = CVarGet("SoftTargetInteract")
-        if status == "ok" and ValuesMatch(current, 3) then
-            NS.SetCVarIfChanged("SoftTargetInteract", 1)
+        -- Mode 3 is this addon's gather targeting. Put it back when sparkles are off while enabled;
+        -- when the addon is disabled, RestoreEngineBackup already restored the user's SoftTargetInteract.
+        local hasBackup = not db.enabled and type(db.engineBackup) == "table" and db.engineBackup.SoftTargetInteract ~= nil
+        if not hasBackup then
+            local current, status = CVarGet("SoftTargetInteract")
+            if status == "ok" and ValuesMatch(current, 3) then
+                NS.SetCVarIfChanged("SoftTargetInteract", 1)
+            end
         end
     end
     if db.enabled then
@@ -1148,9 +1195,15 @@ function NS.ApplySingleFeature(key)
     if not feature then
         return
     end
-    if NS.db and type(NS.db.customCVars) == "table" and feature.ultimate then
-        for name in pairs(feature.ultimate) do
-            NS.db.customCVars[name] = nil
+    if NS.db and type(NS.db.customCVars) == "table" then
+        local bundles = { feature.ultimate, feature.balance, feature.low, feature.off }
+        for b = 1, #bundles do
+            local bundle = bundles[b]
+            if type(bundle) == "table" then
+                for name in pairs(bundle) do
+                    NS.db.customCVars[name] = nil
+                end
+            end
         end
     end
     if not RT.initialApplyDone then
@@ -1187,6 +1240,12 @@ function NS.ApplySingleFeature(key)
 end
 
 function NS.SetProfile(profile, silent)
+    if not NS.db then
+        NS.InitDB()
+    end
+    if not NS.db then
+        return
+    end
     if not (NS.VALID_BASE_PROFILES and NS.VALID_BASE_PROFILES[profile]) then
         profile = "ultimate"
     end
@@ -1500,12 +1559,15 @@ SlashCmdList.XIUSMAXGRAPHICS = function(msg)
         end
         NS.Print("Off. Restored the graphics backup snapshot.")
         NS.RefreshOptions()
-    elseif msg == "ultimate" or msg == "max" then
+    elseif msg == "ultimate" or msg == "ultra" or msg == "max" then
         NS.SetProfile("ultimate")
     elseif msg == "balance" or msg == "balanced" then
         NS.SetProfile("balance")
     elseif msg == "defaults" or msg == "default" or msg == "reset" then
         NS.SetProfile("defaults")
+    elseif msg == "restore" then
+        NS.RestoreEngineBackup()
+        NS.Print("Restored the pre-addon graphics backup snapshot.")
     elseif msg == "low" then
         NS.SetProfile("low")
     elseif msg == "potato" or msg == "min" then

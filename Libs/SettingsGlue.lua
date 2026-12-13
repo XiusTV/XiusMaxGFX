@@ -185,10 +185,10 @@ local function AddTintThumbnailRow(api)
     divider:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 16, 0)
     divider:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -16, 0)
     if divider.SetColorTexture then
-        divider:SetColorTexture(0.28, 0.24, 0.16, 0.4)
+        divider:SetColorTexture(0.72, 0.58, 0.22, 0.65)
     else
         divider:SetTexture("Interface\\Buttons\\WHITE8X8")
-        divider:SetVertexColor(0.28, 0.24, 0.16, 0.4)
+        divider:SetVertexColor(0.72, 0.58, 0.22, 0.65)
     end
 
     local marker = row:CreateTexture(nil, "ARTWORK")
@@ -247,7 +247,8 @@ local function AddTintThumbnailRow(api)
     reset:SetScript("OnEnter", function(self)
         if GameTooltip then
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-            GameTooltip:SetText("Default: None", 1, 1, 1)
+            GameTooltip:SetText("Reset Color Tint", 1, 0.82, 0)
+            GameTooltip:AddLine("Default: None", 0.92, 0.92, 0.92, true)
             GameTooltip:Show()
         end
     end)
@@ -290,7 +291,8 @@ local function AddTintThumbnailRow(api)
             showHover(true)
             if GameTooltip then
                 GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-                GameTooltip:SetText(name, 1, 1, 1)
+                GameTooltip:SetText(name, 1, 0.82, 0)
+                GameTooltip:AddLine("Click to apply this world color tint.", 0.92, 0.92, 0.92, true)
                 GameTooltip:Show()
             end
         end)
@@ -548,8 +550,6 @@ local function BuildGeneralTab(api)
             end },
         },
     })
-
-    api:AddNote("Tip: Ultimate (10) = max graphics. Balance (7) = high quality with less cost. Defaults (5) = baseline. Low (3) = light FPS. Potato (1) = minimum everything with safe lighting. Use the tabs above to customize World & Terrain, Lighting & Effects, or Camera & Sparkles.")
 end
 
 local function BuildWorldTab(api)

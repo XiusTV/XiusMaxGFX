@@ -399,7 +399,7 @@ local function ReadPlateUnitFrame(p)
 end
 
 local function Attach()
-    if not S.holder or not (C_NamePlate and C_NamePlate.GetNamePlateForUnit) then
+    if NS.InCombat() or not S.holder or not (C_NamePlate and C_NamePlate.GetNamePlateForUnit) then
         return false
     end
     local ok, plate = pcall(C_NamePlate.GetNamePlateForUnit, "softinteract")
@@ -409,9 +409,12 @@ local function Attach()
     if plate.IsForbidden and plate:IsForbidden() then
         return false
     end
-    -- Nameplate base rejects addon anchors; only reparent to UnitFrame (no secure hooks).
+    -- Nameplate base rejects addon anchors; only reparent to non-forbidden UnitFrame out of combat.
     local hostOk, host = pcall(ReadPlateUnitFrame, plate)
     if not hostOk or NS.IsSecret(host) or host == nil then
+        return false
+    end
+    if host.IsForbidden and host:IsForbidden() then
         return false
     end
     if S.attachedPlate == host and not S.pendingReparent then
