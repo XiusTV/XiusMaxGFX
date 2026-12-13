@@ -1,2 +1,9 @@
+package-as: XiusMaxGraphics
+
+ignore:
+  - .github
+  - .gitignore
+  - "*.zip"
+
 required-dependencies:
   - xius-core
