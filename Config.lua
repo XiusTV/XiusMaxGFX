@@ -14,7 +14,7 @@ if not XiusCore then
     return
 end
 
-NS.VERSION = "1.7.2"
+NS.VERSION = "1.8.0"
 
 -- Shared ns tables keep file-scope locals low (Lua 5.1 <200 / target <140).
 NS.State = NS.State or {}
@@ -53,7 +53,7 @@ function NS.CombatGate()
     end
 end
 
--- True when a 16001 secret / inaccessible value must not be formatted or used in math.
+-- True when a secret / inaccessible value must not be formatted or used in math.
 function NS.IsSecret(value)
     local secrets = NS.Secrets()
     if secrets then
@@ -694,7 +694,7 @@ NS.MENU_GRAPHICS = {
         worldBaseMip = 0,
         ffxDeath = 0,
     },
-    -- Forever 16001 / Camelot: push every safe validated ceiling. renderScale is never set here.
+    -- Modern / Forever Camelot: push every safe validated ceiling. renderScale is never set here.
     ultimate = {
         graphicsShadowQuality = 5,
         graphicsLiquidDetail = 3,
@@ -1244,7 +1244,7 @@ NS.FEATURES = {
     {
         key = "maxStreaming",
         label = "Maximum asset streaming",
-        tip = "Component texture load limit, worker threads, and body quota for Forever 16001.",
+        tip = "Component texture load limit, worker threads, and body quota for the modern client.",
         category = "image",
         ultimate = {
             componentTexLoadLimit = 48,

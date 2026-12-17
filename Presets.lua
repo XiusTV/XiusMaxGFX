@@ -2,7 +2,7 @@ local addonName, ns = ...
 local NS = ns
 
 --[[
-    Fog / view-distance preset helpers (Forever 16001).
+    Fog / view-distance preset helpers.
     When horizonStart >= farclip, zone transitions disable horizon fog blending
     and distant terrain washes out. Keep horizonStart strictly below farclip.
 ]]

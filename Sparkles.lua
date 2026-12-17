@@ -81,6 +81,10 @@ S.HERB_WORDS = S.HERB_WORDS or {
 }
 
 local function IsSecretTable(value)
+    local sv = NS.Secrets and NS.Secrets()
+    if sv and sv.IsSecretTable then
+        return sv:IsSecretTable(value)
+    end
     if type(issecrettable) ~= "function" then
         return false
     end
@@ -579,18 +583,36 @@ S.events = S.events or CreateFrame("Frame")
 NS.UI.sparkleEvents = S.events
 local events = S.events
 
+local function OnSparklesCombatEnter()
+    if not S.eventsRegistered then
+        return
+    end
+    Hide()
+    QueueSparklesAfterCombat()
+end
+
 local function SyncEvents()
     local want = Wanted()
+    local core = _G.XiusCore
     if want and not S.eventsRegistered then
         SafeRegister(events, "PLAYER_SOFT_INTERACT_CHANGED")
         SafeRegister(events, "NAME_PLATE_UNIT_ADDED")
-        SafeRegister(events, "PLAYER_REGEN_DISABLED")
+        if type(core) == "table" and type(core.RegisterCallback) == "function" then
+            if not S.combatBusBound then
+                S.combatBusBound = true
+                core:RegisterCallback("XIUS_COMBAT_ENTER", sparkles, OnSparklesCombatEnter)
+            end
+        else
+            SafeRegister(events, "PLAYER_REGEN_DISABLED")
+        end
         SafeRegister(events, "PLAYER_ENTERING_WORLD")
         S.eventsRegistered = true
     elseif not want and S.eventsRegistered then
         SafeUnregister(events, "PLAYER_SOFT_INTERACT_CHANGED")
         SafeUnregister(events, "NAME_PLATE_UNIT_ADDED")
-        SafeUnregister(events, "PLAYER_REGEN_DISABLED")
+        if not S.combatBusBound then
+            SafeUnregister(events, "PLAYER_REGEN_DISABLED")
+        end
         SafeUnregister(events, "PLAYER_ENTERING_WORLD")
         S.eventsRegistered = false
     end

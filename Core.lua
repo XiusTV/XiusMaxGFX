@@ -1670,13 +1670,24 @@ function XiusMaxGraphics_OnAddonCompartmentLeave()
     end
 end
 
+local function OnCoreZoneUpdated()
+    if NS.db and NS.db.enabled then
+        NS.ScheduleFogResync()
+    end
+end
+
 NS.UI.events = NS.UI.events or CreateFrame("Frame")
 local events = NS.UI.events
 SafeRegister(events, "ADDON_LOADED")
 SafeRegister(events, "PLAYER_LOGIN")
 SafeRegister(events, "VARIABLES_LOADED")
 SafeRegister(events, "PLAYER_ENTERING_WORLD")
-SafeRegister(events, "ZONE_CHANGED_NEW_AREA")
+local core = _G.XiusCore
+if type(core) == "table" and type(core.RegisterCallback) == "function" then
+    core:RegisterCallback("XIUS_ZONE_UPDATED", NS, OnCoreZoneUpdated)
+else
+    SafeRegister(events, "ZONE_CHANGED_NEW_AREA")
+end
 -- PLAYER_REGEN_ENABLED is owned by XiusCore CombatGate; use NS.QueueApply / QueueRestore.
 
 function NS.SyncProtectWatch()
@@ -1730,9 +1741,7 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
             NS.ScheduleFogResync()
         end
     elseif event == "ZONE_CHANGED_NEW_AREA" then
-        if NS.db and NS.db.enabled then
-            NS.ScheduleFogResync()
-        end
+        OnCoreZoneUpdated()
     elseif event == "CVAR_UPDATE" then
         local db = NS.db
         -- applyingProtect is the re-entrancy guard (SetCVar from protect must not re-enter).
