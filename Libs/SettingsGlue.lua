@@ -117,7 +117,7 @@ NS.Data.aaModes = NS.Data.aaModes or {
     { value = 2, text = "Medium (CMAA)" },
     { value = 4, text = "Max (CMAA 2 / Advanced)" },
 }
-NS.Data.tintPreviewTex = NS.Data.tintPreviewTex or "Interface\\AddOns\\XiusMaxGraphics\\Media\\tint-preview"
+NS.Data.tintPreviewTex = NS.Data.tintPreviewTex or "Interface\\AddOns\\XiusMaxGraphics\\Media\\tint-preview.tga"
 NS.Data.tintNames = NS.Data.tintNames or {
     [0] = "None",
     [1] = "Sepia",

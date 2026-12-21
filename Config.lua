@@ -14,7 +14,7 @@ if not XiusCore then
     return
 end
 
-NS.VERSION = "1.8.0"
+NS.VERSION = "1.9.0"
 
 -- Shared ns tables keep file-scope locals low (Lua 5.1 <200 / target <140).
 NS.State = NS.State or {}

@@ -2,7 +2,7 @@
 ## Title: |cffFFD100Xius|r Max Graphics
 ## Notes: Pick-and-choose graphics upgrades and loot sparkles for World of Warcraft Forever. Type /xgfx
 ## Author: Xius
-## Version: 1.8.0
+## Version: 1.9.0
 ## SavedVariables: XiusMaxGraphicsDB
 ## LoadSavedVariablesFirst: 1
 ## IconTexture: Interface\Icons\INV_Misc_Spyglass_03
@@ -13,7 +13,6 @@
 ## Group: XiusCore
 ## Dependencies: XiusCore
 ## X-Part-Of: XiusCore
-## AllowLoadGameType: forever, camelot
 
 Config.lua
 Presets.lua
