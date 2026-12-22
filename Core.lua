@@ -1722,12 +1722,14 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
         NS.CaptureReloadBaseline()
         ScheduleLoginSettle()
         NS.Print("Loaded v" .. NS.VERSION .. ". Type |cffffd100/xgfx|r for options.")
+        SafeUnregister(events, "PLAYER_LOGIN")
     elseif event == "VARIABLES_LOADED" then
         if NS.db and NS.db.enabled then
             if NS.ApplyAll(true) then
                 ScheduleReapply()
             end
         end
+        SafeUnregister(events, "VARIABLES_LOADED")
     elseif event == "PLAYER_ENTERING_WORLD" then
         local isInitialLogin = not NS.IsSecret(arg1) and arg1
         local isReloadingUi = not NS.IsSecret(arg2) and arg2

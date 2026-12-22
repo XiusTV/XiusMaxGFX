@@ -649,7 +649,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
         end
         if A.UnitIsUnit and not NS.IsSecret(arg1) and type(arg1) == "string" then
             local ok, same = pcall(A.UnitIsUnit, arg1, "softinteract")
-            if not (ok and not NS.IsSecret(same) and same) then
+            if not (ok and canaccessvalue(same) and same) then
                 return
             end
         end

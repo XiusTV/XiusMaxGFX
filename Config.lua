@@ -54,6 +54,7 @@ function NS.CombatGate()
 end
 
 -- True when a secret / inaccessible value must not be formatted or used in math.
+---@secret-guard value is-secret
 function NS.IsSecret(value)
     local secrets = NS.Secrets()
     if secrets then
