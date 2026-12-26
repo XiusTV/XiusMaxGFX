@@ -812,20 +812,26 @@ function NS.ApplyTint()
     end
     if not RT.tintLayer then
         local parent = WorldFrame or UIParent
-        RT.tintLayer = CreateFrame("Frame", nil, parent)
-        RT.tintLayer:SetAllPoints()
-        RT.tintLayer:SetFrameStrata("BACKGROUND")
-        RT.tintTexture = RT.tintLayer:CreateTexture(nil, "BACKGROUND")
-        RT.tintTexture:SetAllPoints()
-        RT.tintTexture:SetBlendMode("MOD")
-        NS.UI.tintLayer = RT.tintLayer
+        local layer = CreateFrame("Frame", nil, parent)
+        layer:SetAllPoints()
+        layer:SetFrameStrata("BACKGROUND")
+        local tex = layer:CreateTexture(nil, "BACKGROUND")
+        tex:SetAllPoints()
+        tex:SetBlendMode("MOD")
+        RT.tintLayer = layer
+        RT.tintTexture = tex
+        NS.UI.tintLayer = layer
     end
     local factor = math.max(0, math.min(1, strength / 100))
     local r = 1 - factor * (1 - color[1])
     local g = 1 - factor * (1 - color[2])
     local b = 1 - factor * (1 - color[3])
-    RT.tintTexture:SetColorTexture(r, g, b, 1)
-    RT.tintLayer:Show()
+    if RT.tintTexture then
+        RT.tintTexture:SetColorTexture(r, g, b, 1)
+    end
+    if RT.tintLayer then
+        RT.tintLayer:Show()
+    end
 end
 
 function NS.SetTint(tintIndex, silent)
